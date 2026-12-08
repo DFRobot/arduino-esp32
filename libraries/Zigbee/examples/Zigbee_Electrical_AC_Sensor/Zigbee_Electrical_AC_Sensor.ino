@@ -1,4 +1,4 @@
-// Copyright 2025 Espressif Systems (Shanghai) PTE LTD
+// Copyright 2026 Espressif Systems (Shanghai) PTE LTD
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,13 +48,20 @@ void onAnalogOutputChange(float analog_output) {
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("Starting...");
 
   // Init button switch
   pinMode(button, INPUT_PULLUP);
 
   // Set analog resolution to 10 bits
   analogReadResolution(10);
+
+  // Initialize Zigbee stack as router
+  if (!Zigbee.role(ZIGBEE_ROUTER)) {
+    Serial.println("Zigbee failed to init!");
+    Serial.println("Rebooting...");
+    delay(1000);
+    ESP.restart();
+  }
 
   // Optional: set Zigbee device name and model
   zbElectricalMeasurement.setManufacturerAndModel("Espressif", "ZigbeeElectricalMeasurementAC");
@@ -88,7 +95,7 @@ void setup() {
 
   Serial.println("Starting Zigbee...");
   // When all EPs are registered, start Zigbee in Router mode
-  if (!Zigbee.begin(ZIGBEE_ROUTER)) {
+  if (!Zigbee.begin()) {
     Serial.println("Zigbee failed to start!");
     Serial.println("Rebooting...");
     ESP.restart();
@@ -127,7 +134,7 @@ void loop() {
     uint16_t current = analogReadMilliVolts(analogPin);         // demonstrates 0-3.3A
     int16_t power = ((voltage / 100) * (current / 1000) * 10);  //calculate power in W
     uint16_t frequency = 50135;                                 // 50.000 Hz
-    Serial.printf("Updating AC voltage to %d (0.01V), current to %d (mA), power to %d (0.1W), frequency to %d (mHz)\r\n", voltage, current, power, frequency);
+    Serial.printf("Updating AC voltage to %u (0.01V), current to %u (mA), power to %d (0.1W), frequency to %u (mHz)\r\n", voltage, current, power, frequency);
 
     // Update the measurements
     zbElectricalMeasurement.setACMeasurement(ZIGBEE_AC_MEASUREMENT_TYPE_VOLTAGE, ZIGBEE_AC_PHASE_TYPE_A, voltage);

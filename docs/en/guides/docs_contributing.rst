@@ -16,14 +16,14 @@ We all know how important documentation is. This project is no different.
 
 This documentation was created in a collaborative and open way, letting everyone contribute, from a small typo fix to a new chapter writing. We try to motivate our community by giving all the support needed through this guide.
 
-The documentation is in **English only**. Future translations can be added when we finish the essential content in English first.
+The documentation is in **American English only**. Future translations can be added when we finish the essential content in English first.
 
 How to Collaborate
 ------------------
 
 Everyone with some knowledge to share is welcome to collaborate.
 
-One thing you need to consider is the fact that your contribution must be concise and assertive since it will be used by people developing projects. The information is very important for everyone, be sure you are not making the developer's life harder!
+One thing you need to consider is the fact that your contribution must be concise and assertive since it will be used by people developing projects. The information is very important for everyone, so be sure you are not making the developer's life harder!
 
 Documentation Guide
 -------------------
@@ -41,7 +41,7 @@ First Steps
 
 Before starting your collaboration, you need to get the documentation source code from the Arduino-ESP32 project.
 
-* **Step 1** - Fork the `Arduino-ESP32`_ to your GitHub account.
+* **Step 1** - Fork the `Arduino-ESP32`_ project to your GitHub account.
 * **Step 2** - Check out the recently created fork.
 * **Step 3** - Create a new branch for the changes/addition to the docs.
 * **Step 4** - Write!
@@ -56,7 +56,7 @@ your system, you may need to use a virtual environment to install the packages.
 
     pip install -r requirements.txt
 
-The requirements file is under the ``docs`` folder.
+The requirements file is in the ``docs`` folder. You also need `Doxygen <https://www.doxygen.nl/>`_ installed on your system (for example, ``brew install doxygen`` on macOS or ``sudo apt install doxygen`` on Debian/Ubuntu) to generate API reference pages from library headers.
 
 Using Visual Studio Code
 ************************
@@ -69,7 +69,7 @@ We also recommend you to install some grammar check extension to help you to rev
 Building
 ********
 
-To build the documentation and generate the HTML files, you can use the following command inside the ``docs`` folder. After a successful build, you can check the files inside the ``_build/en/generic/html`` folder.
+To build the documentation and generate the HTML files, you can run ``build-docs -l en`` (or ``./build.sh``, which uses ``docs/.venv`` automatically if present) inside the ``docs`` folder. After a successful build, you can check the files inside the ``_build/en/generic/html`` folder.
 
 .. code-block::
 
@@ -81,21 +81,17 @@ If everything is ok, you will see some output logs similar to this one:
 
 .. code-block::
 
-    Running Sphinx v2.3.1
-    loading pickled environment... done
-    building [mo]: targets for 0 po files that are out of date
-    building [html]: targets for 35 source files that are out of date
-    updating environment: [extensions changed ('sphinx_tabs.tabs')] 41 added, 3 changed, 0 removed
+    Running Sphinx v7.1.2
+    ...
     reading sources... [100%] tutorials/tutorials
     looking for now-outdated files... none found
     pickling environment... done
     checking consistency... done
     preparing documents... done
     writing output... [100%] tutorials/tutorials
-    generating indices...  genindexdone
-    writing additional pages...  searchdone
-    copying images... [100%] tutorials/../../_static/tutorials/peripherals/tutorial_peripheral_diagram.png
-    copying static files... ... done
+    generating indices... genindex done
+    writing additional pages... search done
+    copying static files... done
     copying extra files... done
     dumping search index in English (code: en)... done
     dumping object inventory... done
@@ -106,12 +102,12 @@ The HTML pages are in ``_build/en/generic/html``.
 Sections
 --------
 
-The Arduino ESP32 is structured in some sections to make it easier to maintain. Here is a brief description of this structure.
+The Arduino ESP32 documentation is structured in sections to make it easier to maintain. Here is a brief description of this structure.
 
-API
-***
+Libraries
+*********
 
-In this section, you will include all the documentation about drivers, libraries, and any other related to the core.
+In this section (``docs/en/libraries/``), you will include all the documentation about drivers, peripherals, and libraries related to the core. A library can be a single ``<library>.rst`` file or a ``<library>/`` folder with multiple pages connected via ``.. toctree::``.
 
 In this section, we do not add general information. For more general information, we have sections for other related parts, like the FAQ, library builder, troubleshooting, etc.
 
@@ -139,7 +135,7 @@ If you want to add a specific tutorial related to the Arduino core for ESP32, th
 Images and Assets
 *****************
 
-All the files used on the documentation must be stored in the ``_static`` folder. Be sure that the content used is not with any copyright restriction.
+All the files used in the documentation must be stored in the ``_static`` folder. Be sure that the content used is not with any copyright restriction.
 
 Documentation Rules
 -------------------
@@ -148,6 +144,11 @@ Here are some guidelines to help you. We also recommend copying a sample file fr
 
 This will help you to follow the structure as well as to get inspired.
 
+Espressif Manual of Style
+*************************
+
+The `Espressif Manual of Style <https://mos.espressif.com/>`_ (esp-mos) describes established practices for Espressif documentation: punctuation, numbers, units, mathematical expressions, figures, color accessibility, tables, UI elements, and admonitions. Follow it when writing or editing pages here.
+
 Basic Structure
 ***************
 
@@ -155,7 +156,7 @@ To help you create a new section from scratch, we recommend you include this str
 
 * **About** - Brief description of the document.
     * Description of the peripheral, driver, protocol, including all different modes and configurations.
-* **API** - Description of each public function, macros, and structs.
+* **API** - Description of each public function, macros, and structs (or generated automatically from header Doxygen comments; see `Automatic API Reference`_ below).
 * **Basic Usage**
 * **Example Application**
 
@@ -170,7 +171,7 @@ API Functions
 To add a new function description, you must know that the users only have access to the public functions.
 
 
-Here is an example of how to add the function description from `I2C API <https://docs.espressif.com/projects/arduino-esp32/en/latest/api/i2c.html>`_:
+Here is an example of how to add the function description from :doc:`I2C </libraries/i2c>`:
 
 .. code-block::
 
@@ -254,6 +255,27 @@ If the API does not have any application example, you can embed the code directl
     .. literalinclude:: ../../../libraries/WiFi/examples/WiFiAccessPoint/WiFiAccessPoint.ino
         :language: arduino
 
+Automatic API Reference
+***********************
+
+Instead of maintaining function signatures by hand in ``.rst`` files, a library can generate its **API Reference** page automatically from Doxygen comments (``@brief``, ``@param``, ``@return``) in its public headers by adding an ``api_docs.yml`` file to the library root (see ``libraries/BLE/api_docs.yml`` for a complete example):
+
+.. code-block:: yaml
+
+    name: ble
+    title: "BLE API"
+    display: "BLE"
+
+    inputs:
+      - src
+
+    excludes:
+      - src/internal
+
+    exclude_patterns:
+      - "*Impl*"
+
+During the build, ``docs/generate_api_docs.py`` generates ``docs/en/api_reference/<name>.rst`` and nests **API Reference** as the last entry under the matching library in the sidebar (resolved from ``name``, or overridden via ``doc:``). Set ``enabled: false`` in ``api_docs.yml`` to temporarily disable generation for a library.
 
 Sphinx Basics
 -------------
@@ -300,7 +322,7 @@ To include links to external content, you can use two ways.
 Images
 ******
 
-To include images in the docs, first, add all the files into the ``_static`` folder with a filename that makes sense for the topic.
+To include images in the docs, first add all the files into the ``_static`` folder with a filename that makes sense for the topic.
 
 After that, you can use the following structure to include the image in the docs.
 
@@ -318,7 +340,7 @@ Be sure the file size does not exceed 600 kB.
 Support
 *******
 
-If you need support on the documentation, you can ask a question in the discussion `here <https://github.com/espressif/arduino-esp32/discussions>`_.
+If you need support on the documentation, you can ask a question in `GitHub discussions <https://github.com/espressif/arduino-esp32/discussions>`_.
 
 Additional Guidelines
 ---------------------

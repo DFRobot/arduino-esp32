@@ -9,9 +9,19 @@
 #include "spi_flash_mmap.h"
 #include "esp_ota_ops.h"
 #include "esp_image_format.h"
+#include "HEXBuilder.h"
 #ifndef UPDATE_NOCRYPT
+#include "mbedtls/build_info.h"
+#if MBEDTLS_VERSION_MAJOR >= 4
+#include "psa/crypto.h"
+#else
 #include "mbedtls/aes.h"
+#endif /* MBEDTLS_VERSION_MAJOR >= 4 */
 #endif /* UPDATE_NOCRYPT */
+
+// Optional SHA-256/SHA-512 live in UpdaterSHA256.cpp / UpdaterSHA512.cpp
+// and are bound from setSHA256() / setSHA512() so --gc-sections can drop
+// mbedtls/PSA hash implementations from Update sketches that never enable them.
 
 static const char *_err2str(uint8_t _error) {
   if (_error == UPDATE_ERROR_OK) {
@@ -48,6 +58,10 @@ static const char *_err2str(uint8_t _error) {
   } else if (_error == UPDATE_ERROR_SIGN) {
     return ("Signature Verification Failed");
 #endif /* UPDATE_SIGN */
+  } else if (_error == UPDATE_ERROR_SHA256) {
+    return ("SHA256 Check Failed");
+  } else if (_error == UPDATE_ERROR_SHA512) {
+    return ("SHA512 Check Failed");
   }
   return ("UNKNOWN");
 }
@@ -79,7 +93,8 @@ UpdateClass::UpdateClass()
 #ifndef UPDATE_NOCRYPT
     _cryptKey(0), _cryptBuffer(0),
 #endif /* UPDATE_NOCRYPT */
-    _buffer(0), _skipBuffer(0), _bufferLen(0), _size(0), _progress_callback(NULL), _progress(0), _command(U_FLASH), _partition(NULL)
+    _buffer(0), _skipBuffer(0), _bufferLen(0), _size(0), _progress_callback(NULL), _progress(0), _command(U_FLASH), _streamTimeout(30000), _partition(NULL),
+    _sha256_ctx(NULL), _sha256_valid(false), _sha512_ctx(NULL), _sha512_valid(false), _sha256Ops(NULL), _sha512Ops(NULL)
 #ifndef UPDATE_NOCRYPT
     ,
     _cryptMode(U_AES_DECRYPT_AUTO), _cryptAddress(0), _cryptCfg(0xf)
@@ -89,6 +104,8 @@ UpdateClass::UpdateClass()
     _hash(NULL), _sign(NULL), _signatureBuffer(NULL), _signatureSize(0), _hashType(-1)
 #endif /* UPDATE_SIGN */
 {
+  memset(_sha256_result, 0, sizeof(_sha256_result));
+  memset(_sha512_result, 0, sizeof(_sha512_result));
 }
 
 UpdateClass &UpdateClass::onProgress(THandlerFunction_Progress fn) {
@@ -115,6 +132,13 @@ void UpdateClass::_reset() {
   }
 #endif /* UPDATE_SIGN */
 
+  if (_sha256Ops) {
+    _sha256Ops->freeContext(_sha256_ctx);
+  }
+  if (_sha512Ops) {
+    _sha512Ops->freeContext(_sha512_ctx);
+  }
+
 #ifndef UPDATE_NOCRYPT
   _cryptBuffer = nullptr;
 #endif /* UPDATE_NOCRYPT */
@@ -124,9 +148,6 @@ void UpdateClass::_reset() {
   _progress = 0;
   _size = 0;
   _command = U_FLASH;
-#ifdef UPDATE_SIGN
-  _signatureSize = 0;
-#endif /* UPDATE_SIGN */
 
   if (_ledPin != -1) {
     digitalWrite(_ledPin, !_ledOn);  // off
@@ -174,7 +195,7 @@ bool UpdateClass::installSignature(UpdaterVerifyClass *sign) {
   const char *hashName = (hashType == HASH_SHA256)   ? "SHA-256"
                          : (hashType == HASH_SHA384) ? "SHA-384"
                                                      : "SHA-512";
-  log_i("Signature verification installed (hash: %s, signature size: %u bytes)", hashName, _signatureSize);
+  log_i("Signature verification installed (hash: %s, signature size: %lu bytes)", hashName, (unsigned long)_signatureSize);
   return true;
 }
 #endif /* UPDATE_SIGN */
@@ -194,6 +215,15 @@ bool UpdateClass::begin(size_t size, int command, int ledPin, uint8_t ledOn, con
   _error = 0;
   _target_md5 = emptyString;
   _md5 = MD5Builder();
+  _sha256_valid = false;
+  memset(_sha256_result, 0, sizeof(_sha256_result));
+  _sha512_valid = false;
+  memset(_sha512_result, 0, sizeof(_sha512_result));
+#ifndef UPDATE_NOCRYPT
+  _target_md5_decrypted = true;
+  _target_sha256_decrypted = true;
+  _target_sha512_decrypted = true;
+#endif /* UPDATE_NOCRYPT */
 
 #ifdef UPDATE_SIGN
   // Create and initialize signature hash if signature verification is enabled
@@ -225,7 +255,7 @@ bool UpdateClass::begin(size_t size, int command, int ledPin, uint8_t ledOn, con
   // Validate size is large enough to contain firmware + signature
   if (_signatureSize > 0 && size < _signatureSize) {
     _error = UPDATE_ERROR_SIZE;
-    log_e("Size too small for signature: %u < %u", size, _signatureSize);
+    log_e("Size too small for signature: %lu < %lu", (unsigned long)size, (unsigned long)_signatureSize);
     return false;
   }
 #endif /* UPDATE_SIGN */
@@ -273,7 +303,7 @@ bool UpdateClass::begin(size_t size, int command, int ledPin, uint8_t ledOn, con
     log_d("FS Partition: %s", _partition->label);
   } else {
     _error = UPDATE_ERROR_BAD_ARGUMENT;
-    log_e("bad command %u", command);
+    log_e("bad command %d", command);
     return false;
   }
 
@@ -281,7 +311,7 @@ bool UpdateClass::begin(size_t size, int command, int ledPin, uint8_t ledOn, con
     size = _partition->size;
   } else if (size > _partition->size) {
     _error = UPDATE_ERROR_SIZE;
-    log_e("too large %u > %u", size, _partition->size);
+    log_e("too large %lu > %" PRIu32, (unsigned long)size, _partition->size);
     return false;
   }
 
@@ -512,6 +542,64 @@ bool UpdateClass::_decryptBuffer() {
   uint8_t tweaked_key[ENCRYPTED_KEY_SIZE];
   int done = 0;
 
+#if MBEDTLS_VERSION_MAJOR >= 4
+  /* mbedtls 4.x removed the legacy AES API; use PSA cipher instead */
+  psa_key_attributes_t key_attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_usage_flags(&key_attr, PSA_KEY_USAGE_ENCRYPT);
+  psa_set_key_algorithm(&key_attr, PSA_ALG_ECB_NO_PADDING);
+  psa_set_key_type(&key_attr, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&key_attr, 256);
+
+  psa_key_id_t key_id = PSA_KEY_ID_NULL;
+  size_t last_key_address = (size_t)-1;
+  uint8_t ecb_out[ENCRYPTED_BLOCK_SIZE];
+
+  while ((_bufferLen - done) >= ENCRYPTED_BLOCK_SIZE) {
+    // Step 1: Reverse byte order of the 16-byte block
+    for (int i = 0; i < ENCRYPTED_BLOCK_SIZE; i++) {
+      _cryptBuffer[(ENCRYPTED_BLOCK_SIZE - 1) - i] = _buffer[i + done];
+    }
+
+    // Update tweaked key every ENCRYPTED_TWEAK_BLOCK_SIZE (32) bytes or at start
+    size_t cur_address = _cryptAddress + _progress + done;
+    size_t tweak_base = cur_address - (cur_address % ENCRYPTED_TWEAK_BLOCK_SIZE);
+    if (tweak_base != last_key_address) {
+      last_key_address = tweak_base;
+      _cryptKeyTweak(cur_address, tweaked_key);
+      if (key_id != PSA_KEY_ID_NULL) {
+        psa_destroy_key(key_id);
+        key_id = PSA_KEY_ID_NULL;
+      }
+      if (psa_import_key(&key_attr, tweaked_key, ENCRYPTED_KEY_SIZE, &key_id) != PSA_SUCCESS) {
+        return false;
+      }
+    }
+
+    // Step 2: Apply AES-ECB encryption (this decrypts due to the involutory scheme)
+    // Use multipart API to avoid aliasing and IV-prepend issues with the one-shot API
+    psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+    size_t out_len = 0, finish_len = 0;
+    if (psa_cipher_encrypt_setup(&op, key_id, PSA_ALG_ECB_NO_PADDING) != PSA_SUCCESS
+        || psa_cipher_update(&op, _cryptBuffer, ENCRYPTED_BLOCK_SIZE, ecb_out, sizeof(ecb_out), &out_len) != PSA_SUCCESS
+        || psa_cipher_finish(&op, ecb_out + out_len, sizeof(ecb_out) - out_len, &finish_len) != PSA_SUCCESS) {
+      psa_cipher_abort(&op);
+      psa_destroy_key(key_id);
+      return false;
+    }
+    memcpy(_cryptBuffer, ecb_out, ENCRYPTED_BLOCK_SIZE);
+
+    // Step 3: Reverse byte order back to get the decrypted plaintext
+    for (int i = 0; i < ENCRYPTED_BLOCK_SIZE; i++) {
+      _buffer[i + done] = _cryptBuffer[(ENCRYPTED_BLOCK_SIZE - 1) - i];
+    }
+
+    done += ENCRYPTED_BLOCK_SIZE;
+  }
+
+  if (key_id != PSA_KEY_ID_NULL) {
+    psa_destroy_key(key_id);
+  }
+#else
   mbedtls_aes_context ctx;
   mbedtls_aes_init(&ctx);
 
@@ -542,6 +630,7 @@ bool UpdateClass::_decryptBuffer() {
 
     done += ENCRYPTED_BLOCK_SIZE;
   }
+#endif /* MBEDTLS_VERSION_MAJOR >= 4 */
 
   return true;
 }
@@ -560,6 +649,18 @@ bool UpdateClass::_writeBuffer() {
 
   if (!_target_md5_decrypted) {
     _md5.add(_buffer, _bufferLen);
+  }
+  if (!_target_sha256_decrypted) {
+    if (_sha256Ops && !_sha256Ops->update(_sha256_ctx, _buffer, _bufferLen)) {
+      _abort(UPDATE_ERROR_SHA256);
+      return false;
+    }
+  }
+  if (!_target_sha512_decrypted) {
+    if (_sha512Ops && !_sha512Ops->update(_sha512_ctx, _buffer, _bufferLen)) {
+      _abort(UPDATE_ERROR_SHA512);
+      return false;
+    }
   }
 
   //check if data in buffer needs decrypting
@@ -615,7 +716,7 @@ bool UpdateClass::_writeBuffer() {
     return false;
   }
 
-  //restore magic or md5 will fail
+  //restore magic or md5/sha256/sha512 will fail
   if (!_progress && _command == U_FLASH) {
     _buffer[0] = ESP_IMAGE_HEADER_MAGIC;
   }
@@ -623,6 +724,22 @@ bool UpdateClass::_writeBuffer() {
   if (_target_md5_decrypted) {
 #endif /* UPDATE_NOCRYPT */
     _md5.add(_buffer, _bufferLen);
+#ifndef UPDATE_NOCRYPT
+  }
+  if (_target_sha256_decrypted) {
+#endif /* UPDATE_NOCRYPT */
+    if (_sha256Ops && !_sha256Ops->update(_sha256_ctx, _buffer, _bufferLen)) {
+      _abort(UPDATE_ERROR_SHA256);
+      return false;
+    }
+#ifndef UPDATE_NOCRYPT
+  }
+  if (_target_sha512_decrypted) {
+#endif /* UPDATE_NOCRYPT */
+    if (_sha512Ops && !_sha512Ops->update(_sha512_ctx, _buffer, _bufferLen)) {
+      _abort(UPDATE_ERROR_SHA512);
+      return false;
+    }
 #ifndef UPDATE_NOCRYPT
   }
 #endif /* UPDATE_NOCRYPT */
@@ -702,13 +819,49 @@ bool UpdateClass::setMD5(
   return true;
 }
 
+String UpdateClass::sha256String(void) {
+  if (!_sha256_valid) {
+    return String();
+  }
+  return HEXBuilder::bytes2hex(_sha256_result, sizeof(_sha256_result));
+}
+
+void UpdateClass::sha256(uint8_t *result) {
+  if (!result) {
+    return;
+  }
+  if (_sha256_valid) {
+    memcpy(result, _sha256_result, sizeof(_sha256_result));
+  } else {
+    memset(result, 0, sizeof(_sha256_result));
+  }
+}
+
+String UpdateClass::sha512String(void) {
+  if (!_sha512_valid) {
+    return String();
+  }
+  return HEXBuilder::bytes2hex(_sha512_result, sizeof(_sha512_result));
+}
+
+void UpdateClass::sha512(uint8_t *result) {
+  if (!result) {
+    return;
+  }
+  if (_sha512_valid) {
+    memcpy(result, _sha512_result, sizeof(_sha512_result));
+  } else {
+    memset(result, 0, sizeof(_sha512_result));
+  }
+}
+
 bool UpdateClass::end(bool evenIfRemaining) {
   if (hasError() || _size == 0) {
     return false;
   }
 
   if (!isFinished() && !evenIfRemaining) {
-    log_e("premature end: res:%u, pos:%u/%u\n", getError(), progress(), _size);
+    log_e("premature end: res:%u, pos:%lu/%lu\n", getError(), (unsigned long)progress(), (unsigned long)_size);
     _abort(UPDATE_ERROR_ABORT);
     return false;
   }
@@ -724,6 +877,22 @@ bool UpdateClass::end(bool evenIfRemaining) {
   if (_target_md5.length()) {
     if (_target_md5 != _md5.toString()) {
       _abort(UPDATE_ERROR_MD5);
+      return false;
+    }
+  }
+
+  bool sha256_used = _sha256_ctx != nullptr;
+  if (sha256_used) {
+    if (!_sha256Ops || !_sha256Ops->finish(_sha256_ctx, _sha256_result, _sha256_valid)) {
+      _abort(UPDATE_ERROR_SHA256);
+      return false;
+    }
+  }
+
+  bool sha512_used = _sha512_ctx != nullptr;
+  if (sha512_used) {
+    if (!_sha512Ops || !_sha512Ops->finish(_sha512_ctx, _sha512_result, _sha512_valid)) {
+      _abort(UPDATE_ERROR_SHA512);
       return false;
     }
   }
@@ -745,7 +914,9 @@ bool UpdateClass::end(bool evenIfRemaining) {
 
     // Read signature from partition (last 512 bytes of what was written)
     size_t firmwareSize = _size - _signatureSize;
-    log_d("Reading signature from offset %u (firmware size: %u, total size: %u)", firmwareSize, firmwareSize, _size);
+    log_d(
+      "Reading signature from offset %lu (firmware size: %lu, total size: %lu)", (unsigned long)firmwareSize, (unsigned long)firmwareSize, (unsigned long)_size
+    );
     if (!ESP.partitionRead(_partition, firmwareSize, (uint32_t *)_signatureBuffer, maxSigSize)) {
       log_e("Failed to read signature from partition");
       _abort(UPDATE_ERROR_SIGN);
@@ -763,7 +934,10 @@ bool UpdateClass::end(bool evenIfRemaining) {
   }
 #endif /* UPDATE_SIGN */
 
-  return _verifyEnd();
+  bool success = _verifyEnd();
+  _sha256_valid = success && sha256_used;
+  _sha512_valid = success && sha512_used;
+  return success;
 }
 
 size_t UpdateClass::write(uint8_t *data, size_t len) {
@@ -800,7 +974,6 @@ size_t UpdateClass::write(uint8_t *data, size_t len) {
 size_t UpdateClass::writeStream(Stream &data) {
   size_t written = 0;
   size_t toRead = 0;
-  int timeout_failures = 0;
 
   if (hasError() || !isRunning()) {
     return 0;
@@ -831,16 +1004,17 @@ size_t UpdateClass::writeStream(Stream &data) {
     }
 
     /*
-        Init read&timeout counters and try to read, if read failed, increase counter,
-        wait 100ms and try to read again. If counter > 300 (30 sec), give up/abort
+        Try to read; if nothing came, wait 100ms and try again. Give up/abort once
+        nothing has come for _streamTimeout (setStreamTimeout(), 30 sec by default).
+        Measured in time rather than attempts, because readBytes() itself waits for
+        the stream's timeout before returning nothing
         */
     toRead = 0;
-    timeout_failures = 0;
+    uint32_t readStart = millis();
     while (!toRead) {
       toRead = data.readBytes(_buffer + _bufferLen, bytesToRead);
       if (toRead == 0) {
-        timeout_failures++;
-        if (timeout_failures >= 300) {
+        if (millis() - readStart >= _streamTimeout) {
           _abort(UPDATE_ERROR_STREAM);
           return written;
         }

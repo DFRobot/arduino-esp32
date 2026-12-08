@@ -47,6 +47,34 @@
 #include "esp_netif_types.h"
 #include "esp_netif_defaults.h"
 #include "esp_eth_phy.h"
+#include "esp_idf_version.h"
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define emac_rmii_clock_gpio_t  int
+#define esp_eth_phy_new_lan87xx esp_eth_phy_new_generic
+#define esp_eth_phy_new_ip101   esp_eth_phy_new_generic
+#define esp_eth_phy_new_rtl8201 esp_eth_phy_new_generic
+#define esp_eth_phy_new_dp83848 esp_eth_phy_new_generic
+#define esp_eth_phy_new_ksz80xx esp_eth_phy_new_generic
+#if CONFIG_IDF_TARGET_ESP32
+#define EMAC_APPL_CLK_OUT_GPIO 0
+#define EMAC_CLK_OUT_GPIO      16
+#define EMAC_CLK_OUT_180_GPIO  17
+#define EMAC_CLK_IN_GPIO       0
+#endif
+#if CONFIG_ETH_SPI_ETHERNET_DM9051
+#include "esp_eth_phy_dm9051.h"
+#include "esp_eth_mac_dm9051.h"
+#endif
+#if CONFIG_ETH_SPI_ETHERNET_W5500
+#include "esp_eth_phy_w5500.h"
+#include "esp_eth_mac_w5500.h"
+#endif
+#if CONFIG_ETH_SPI_ETHERNET_KSZ8851SNL
+#include "esp_eth_phy_ksz8851snl.h"
+#include "esp_eth_mac_ksz8851snl.h"
+#endif
+#endif
 
 #define NUM_SUPPORTED_ETH_PORTS 3
 static ETHClass *_ethernets[NUM_SUPPORTED_ETH_PORTS] = {NULL, NULL, NULL};
@@ -140,10 +168,10 @@ ETHClass::ETHClass(uint8_t eth_index)
     _spi_freq_mhz(20), _pin_cs(-1), _pin_irq(-1), _pin_rst(-1), _pin_sck(-1), _pin_miso(-1), _pin_mosi(-1)
 #if CONFIG_ETH_USE_ESP32_EMAC
     ,
-    _pin_mcd(-1), _pin_mdio(-1), _pin_power(-1), _pin_rmii_clock(-1)
+    _pin_mdc(-1), _pin_mdio(-1), _pin_power(-1), _pin_rmii_clock(-1)
 #endif /* CONFIG_ETH_USE_ESP32_EMAC */
     ,
-    _task_stack_size(4096), _eth_connected_event_handle(0) {
+    _task_stack_size(4096), _poll_period_ms(10), _eth_connected_event_handle(0) {
 }
 
 ETHClass::~ETHClass() {}
@@ -159,6 +187,10 @@ bool ETHClass::ethDetachBus(void *bus_pointer) {
 
 void ETHClass::setTaskStackSize(size_t size) {
   _task_stack_size = size;
+}
+
+void ETHClass::setPollPeriod(uint32_t poll_period_ms) {
+  _poll_period_ms = poll_period_ms;
 }
 
 #if CONFIG_ETH_USE_ESP32_EMAC
@@ -191,12 +223,108 @@ void ETHClass::setTaskStackSize(size_t size) {
     .clock_config_out_in = {                                                       \
       .rmii = {                                                                    \
         .clock_mode = EMAC_CLK_EXT_IN,                                             \
-        .clock_gpio = (emac_rmii_clock_gpio_t) - 1                                 \
+        .clock_gpio = (emac_rmii_clock_gpio_t)ETH_RMII_CLK_IN                      \
       }                                                                            \
     },                                                                             \
   }
+#elif CONFIG_IDF_TARGET_ESP32S31
+#define ETH_EMAC_DEFAULT_CONFIG()                                                  \
+  {                                                                                \
+    .smi_gpio = {.mdc_num = 5, .mdio_num = 6},                                     \
+    .interface = EMAC_DATA_INTERFACE_RGMII,                                        \
+    .clock_config = {                                                              \
+      .rgmii = {                                                                   \
+        .clock_rx_gpio = ETH_RMII_RX_CLK,                                          \
+        .clock_tx_gpio = ETH_RMII_TX_CLK,                                          \
+        .clock_phy_ref_gpio = -1                                                   \
+      }                                                                            \
+    },                                                                             \
+    .dma_burst_len = ETH_DMA_BURST_LEN_16,                                         \
+    .intr_priority = 0,                                                            \
+    .emac_dataif_gpio = {                                                          \
+      .rgmii = {                                                                   \
+        .tx_ctl_num = ETH_RMII_TX_CTL,                                             \
+        .txd0_num = ETH_RMII_TX0,                                                  \
+        .txd1_num = ETH_RMII_TX1,                                                  \
+        .txd2_num = ETH_RMII_TX2,                                                  \
+        .txd3_num = ETH_RMII_TX3,                                                  \
+        .rx_ctl_num = ETH_RMII_RX_CTL,                                             \
+        .rxd0_num = ETH_RMII_RX0,                                                  \
+        .rxd1_num = ETH_RMII_RX1,                                                  \
+        .rxd2_num = ETH_RMII_RX2,                                                  \
+        .rxd3_num = ETH_RMII_RX3,                                                  \
+      }                                                                            \
+    },                                                                             \
+    .clock_config_out_in = {                                                       \
+      .rgmii = {                                                                   \
+        .clock_rx_gpio = -1,                                                       \
+        .clock_tx_gpio = -1,                                                       \
+        .clock_phy_ref_gpio = -1                                                   \
+      }                                                                            \
+    },                                                                             \
+    .mdc_freq_hz = 0,                                                              \
+  }
 #endif
 // clang-format on
+
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+#define ETH_RETURN_ON_ERROR(e, m) \
+  {                               \
+    esp_err_t r = e;              \
+    if (r != ESP_OK) {            \
+      log_e(m);                   \
+      return r;                   \
+    }                             \
+  }
+/**
+ * @brief Initialize YT8531 PHY specific configuration
+ *
+ * @note This function demonstrates how to configure PHY specific registers needed for proper
+ *       operation of the PHY without specific PHY driver by just using the esp_eth_ioctl API.
+ *       This example is YT8531 specific but you can use it as a template to configure other PHYs.
+ *
+ * @param eth_handle Ethernet handle
+ * @return ESP_OK on success, ESP_FAIL on failure
+ */
+static esp_err_t eth_phy_yt8531_specific_init(esp_eth_handle_t eth_handle) {
+  /* When the YT8531 PHY is reset during the Generic 802.3 PHY driver initialization, it disables auto negotiation.
+     * So we need to enable it again. This is undocumented but observed behavior.
+     */
+  bool auto_nego_en = true;
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_S_AUTONEGO, &auto_nego_en), "set auto negotiation failed");
+
+  /*
+    * RGMII requires Tx and Rx paths clock delays to be configured.
+    *
+    * Target delay: ~2 ns on both Tx and Rx.
+    */
+  esp_eth_phy_reg_rw_data_t phy_reg = {.reg_value_p = NULL};
+  uint32_t reg_val;
+  phy_reg.reg_value_p = &reg_val;
+
+  // --- Configure RX ~2 ns coarse delay (EXT_CHIP_CONFIG 0xA001, bit[8]) ---
+  reg_val = 0xA001;
+  phy_reg.reg_addr = 0x1E;  // EXT address register
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_WRITE_PHY_REG, &phy_reg), "write EXT addr reg (Chip_Config) failed");
+  phy_reg.reg_addr = 0x1F;  // EXT data register
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_READ_PHY_REG, &phy_reg), "read Chip_Config failed");
+  reg_val |= (1U << 8);  // set rxc_dly_en
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_WRITE_PHY_REG, &phy_reg), "write Chip_Config failed");
+
+  // --- Configure TX ~2 ns delay (EXT_RGMII_CONFIG1 0xA003, bits[7:0]) ---
+  reg_val = 0xA003;
+  phy_reg.reg_addr = 0x1E;  // EXT address register
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_WRITE_PHY_REG, &phy_reg), "write EXT addr reg (RGMII_Config1) failed");
+  phy_reg.reg_addr = 0x1F;  // EXT data register
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_READ_PHY_REG, &phy_reg), "read RGMII_Config1 failed");
+  // Clear tx_delay_sel [3:0] and tx_delay_sel_fe [7:4], then set both to 13 (~1.95 ns)
+  reg_val = (reg_val & ~0x00FFU) | (13U << 4) | (13U << 0);
+  ETH_RETURN_ON_ERROR(esp_eth_ioctl(eth_handle, ETH_CMD_WRITE_PHY_REG, &phy_reg), "write RGMII_Config1 failed");
+
+  log_i("RGMII PHY delays configured: Rx ~2 ns (coarse), Tx ~2 ns (13 steps x 150 ps)");
+  return ESP_OK;
+}
+#endif
 
 bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, int power, eth_clock_mode_t clock_mode) {
   esp_err_t ret = ESP_OK;
@@ -207,12 +335,12 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
     return true;
   }
   if (phy_addr < ETH_PHY_ADDR_AUTO) {
-    log_e("Invalid PHY address: %d, set to ETH_PHY_ADDR_AUTO for auto detection", phy_addr);
+    log_e("Invalid PHY address: %" PRIi32 ", set to ETH_PHY_ADDR_AUTO for auto detection", phy_addr);
     return false;
   }
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_RMII, ETHClass::ethDetachBus);
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_CLK, ETHClass::ethDetachBus);
-  perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_MCD, ETHClass::ethDetachBus);
+  perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_MDC, ETHClass::ethDetachBus);
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_MDIO, ETHClass::ethDetachBus);
   if (power != -1) {
     perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_PWR, ETHClass::ethDetachBus);
@@ -239,18 +367,28 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
   mac_config.smi_gpio.mdc_num = digitalPinToGPIONumber(mdc);
   mac_config.smi_gpio.mdio_num = digitalPinToGPIONumber(mdio);
 
-  _pin_mcd = digitalPinToGPIONumber(mdc);
-  _pin_mdio = digitalPinToGPIONumber(mdio);
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32P4
   _pin_rmii_clock = mac_config.clock_config.rmii.clock_gpio;
+#endif
+  _pin_mdc = digitalPinToGPIONumber(mdc);
+  _pin_mdio = digitalPinToGPIONumber(mdio);
   _pin_power = digitalPinToGPIONumber(power);
 
-  if (!perimanClearPinBus(_pin_rmii_clock)) {
+#if CONFIG_IDF_TARGET_ESP32P4 && ETH_RMII_CLK_IN >= 0
+  if (!perimanClearPinBus(ETH_RMII_CLK_IN)) {
     return false;
   }
-  if (!perimanClearPinBus(_pin_mcd)) {
+#endif
+  if (!perimanClearPinBus(_pin_mdc)) {
     return false;
   }
   if (!perimanClearPinBus(_pin_mdio)) {
+    return false;
+  }
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+
+#else
+  if (!perimanClearPinBus(_pin_rmii_clock)) {
     return false;
   }
   if (!perimanClearPinBus(ETH_RMII_TX_EN)) {
@@ -271,6 +409,7 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
   if (!perimanClearPinBus(ETH_RMII_CRS_DV)) {
     return false;
   }
+#endif
   if (_pin_power != -1) {
     if (!perimanClearPinBus(_pin_power)) {
       return false;
@@ -295,6 +434,9 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
     case ETH_PHY_GENERIC: _phy = esp_eth_phy_new_generic(&phy_config); break;
 #endif
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+    case ETH_PHY_YT8531DC: _phy = esp_eth_phy_new_generic(&phy_config); break;
+#endif
     case ETH_PHY_LAN8720: _phy = esp_eth_phy_new_lan87xx(&phy_config); break;
     case ETH_PHY_TLK110:  _phy = esp_eth_phy_new_ip101(&phy_config); break;
     case ETH_PHY_RTL8201: _phy = esp_eth_phy_new_rtl8201(&phy_config); break;
@@ -317,12 +459,27 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
   ret = esp_eth_driver_install(&eth_config, &_eth_handle);
   if (ret != ESP_OK) {
     log_e("Ethernet driver install failed: %d", ret);
+    _delMacAndPhy();
     return false;
   }
   if (_eth_handle == NULL) {
     log_e("esp_eth_driver_install failed! eth_handle is NULL");
+    _delMacAndPhy();
     return false;
   }
+
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+  if (type == ETH_PHY_YT8531DC) {
+    //Run specific init
+    if (eth_phy_yt8531_specific_init(_eth_handle) != ESP_OK) {
+      log_e("YT8531 PHY specific initialization failed");
+      esp_eth_driver_uninstall(_eth_handle);
+      _delMacAndPhy();
+      _eth_handle = NULL;
+      return false;
+    }
+  }
+#endif
 
   esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
 
@@ -333,11 +490,11 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
   char num_str[3];
   itoa(_eth_index, num_str, 10);
   if (_eth_index == 0) {
-    strcpy(if_key_str, "ETH_DEF");
+    snprintf(if_key_str, sizeof(if_key_str), "ETH_DEF");
   } else {
-    strcat(strcpy(if_key_str, "ETH_"), num_str);
+    snprintf(if_key_str, sizeof(if_key_str), "ETH_%s", num_str);
   }
-  strcat(strcpy(if_desc_str, "eth"), num_str);
+  snprintf(if_desc_str, sizeof(if_desc_str), "eth%s", num_str);
 
   esp_netif_inherent_config_t esp_netif_config = ESP_NETIF_INHERENT_DEFAULT_ETH();
   esp_netif_config.if_key = if_key_str;
@@ -396,13 +553,22 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
 
   _eth_started = true;
 
-  if (!perimanSetPinBus(_pin_rmii_clock, ESP32_BUS_TYPE_ETHERNET_CLK, (void *)(this), -1, -1)) {
+#if CONFIG_IDF_TARGET_ESP32P4 && ETH_RMII_CLK_IN >= 0
+  if (!perimanSetPinBus(ETH_RMII_CLK_IN, ESP32_BUS_TYPE_ETHERNET_CLK, (void *)(this), -1, -1)) {
     goto err;
   }
-  if (!perimanSetPinBus(_pin_mcd, ESP32_BUS_TYPE_ETHERNET_MCD, (void *)(this), -1, -1)) {
+#endif
+  if (!perimanSetPinBus(_pin_mdc, ESP32_BUS_TYPE_ETHERNET_MDC, (void *)(this), -1, -1)) {
     goto err;
   }
   if (!perimanSetPinBus(_pin_mdio, ESP32_BUS_TYPE_ETHERNET_MDIO, (void *)(this), -1, -1)) {
+    goto err;
+  }
+
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+
+#else
+  if (!perimanSetPinBus(_pin_rmii_clock, ESP32_BUS_TYPE_ETHERNET_CLK, (void *)(this), -1, -1)) {
     goto err;
   }
 
@@ -424,7 +590,7 @@ bool ETHClass::begin(eth_phy_type_t type, int32_t phy_addr, int mdc, int mdio, i
   if (!perimanSetPinBus(ETH_RMII_CRS_DV, ESP32_BUS_TYPE_ETHERNET_RMII, (void *)(this), -1, -1)) {
     goto err;
   }
-
+#endif
   if (_pin_power != -1) {
     if (!perimanSetPinBus(_pin_power, ESP32_BUS_TYPE_ETHERNET_PWR, (void *)(this), -1, -1)) {
       goto err;
@@ -468,7 +634,7 @@ esp_err_t ETHClass::eth_spi_read(uint32_t cmd, uint32_t addr, void *data, uint32
   if (_spi == NULL) {
     return ESP_FAIL;
   }
-  // log_i(" 0x%04lx 0x%04lx %lu", cmd, addr, data_len);
+  // log_i(" 0x%04" PRIx32 " 0x%04" PRIx32 " %" PRIu32, cmd, addr, data_len);
   _spi->beginTransaction(SPISettings(_spi_freq_mhz * 1000 * 1000, MSBFIRST, SPI_MODE0));
   digitalWrite(_pin_cs, LOW);
 
@@ -509,7 +675,7 @@ esp_err_t ETHClass::eth_spi_write(uint32_t cmd, uint32_t addr, const void *data,
   if (_spi == NULL) {
     return ESP_FAIL;
   }
-  // log_i("0x%04lx 0x%04lx %lu", cmd, addr, data_len);
+  // log_i("0x%04" PRIx32 " 0x%04" PRIx32 " %" PRIu32, cmd, addr, data_len);
   _spi->beginTransaction(SPISettings(_spi_freq_mhz * 1000 * 1000, MSBFIRST, SPI_MODE0));
   digitalWrite(_pin_cs, LOW);
 
@@ -570,7 +736,7 @@ bool ETHClass::beginSPI(
     return false;
   }
   if (phy_addr < ETH_PHY_ADDR_AUTO) {
-    log_e("Invalid PHY address: %d, set to ETH_PHY_ADDR_AUTO for auto detection", phy_addr);
+    log_e("Invalid PHY address: %" PRIi32 ", set to ETH_PHY_ADDR_AUTO for auto detection", phy_addr);
     return false;
   }
 
@@ -627,8 +793,7 @@ bool ETHClass::beginSPI(
     digitalWrite(_pin_cs, HIGH);
     char cs_num_str[3];
     itoa(_eth_index, cs_num_str, 10);
-    strcat(strcpy(_cs_str, "ETH_CS["), cs_num_str);
-    strcat(_cs_str, "]");
+    snprintf(_cs_str, sizeof(_cs_str), "ETH_CS[%s]", cs_num_str);
     perimanSetPinBusExtraType(_pin_cs, _cs_str);
   }
 #endif
@@ -690,7 +855,7 @@ bool ETHClass::beginSPI(
     mac_config.int_gpio_num = _pin_irq;
 #if ETH_SPI_SUPPORTS_NO_IRQ
     if (_pin_irq < 0) {
-      mac_config.poll_period_ms = 10;
+      mac_config.poll_period_ms = _poll_period_ms;
     }
 #endif
 #if ETH_SPI_SUPPORTS_CUSTOM
@@ -803,11 +968,11 @@ bool ETHClass::beginSPI(
   char num_str[3];
   itoa(_eth_index, num_str, 10);
   if (_eth_index == 0) {
-    strcpy(if_key_str, "ETH_DEF");
+    snprintf(if_key_str, sizeof(if_key_str), "ETH_DEF");
   } else {
-    strcat(strcpy(if_key_str, "ETH_"), num_str);
+    snprintf(if_key_str, sizeof(if_key_str), "ETH_%s", num_str);
   }
-  strcat(strcpy(if_desc_str, "eth"), num_str);
+  snprintf(if_desc_str, sizeof(if_desc_str), "eth%s", num_str);
 
   esp_netif_inherent_config_t esp_netif_config = ESP_NETIF_INHERENT_DEFAULT_ETH();
   esp_netif_config.if_key = if_key_str;
@@ -1017,15 +1182,15 @@ void ETHClass::end(void) {
 #if ETH_SPI_SUPPORTS_CUSTOM
   _spi = NULL;
 #endif
-#if (CONFIG_ETH_USE_ESP32_EMAC && !defined(CONFIG_IDF_TARGET_ESP32P4))
+#if (CONFIG_ETH_USE_ESP32_EMAC && CONFIG_IDF_TARGET_ESP32)
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_RMII, empty_ethDetachBus);
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_CLK, empty_ethDetachBus);
-  perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_MCD, empty_ethDetachBus);
+  perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_MDC, empty_ethDetachBus);
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_MDIO, empty_ethDetachBus);
   perimanSetBusDeinit(ESP32_BUS_TYPE_ETHERNET_PWR, empty_ethDetachBus);
-  if (_pin_rmii_clock != -1 && _pin_mcd != -1 && _pin_mdio != -1) {
+  if (_pin_rmii_clock != -1 && _pin_mdc != -1 && _pin_mdio != -1) {
     perimanClearPinBus(_pin_rmii_clock);
-    perimanClearPinBus(_pin_mcd);
+    perimanClearPinBus(_pin_mdc);
     perimanClearPinBus(_pin_mdio);
 
     perimanClearPinBus(ETH_RMII_TX_EN);
@@ -1036,7 +1201,7 @@ void ETHClass::end(void) {
     perimanClearPinBus(ETH_RMII_CRS_DV);
 
     _pin_rmii_clock = -1;
-    _pin_mcd = -1;
+    _pin_mdc = -1;
     _pin_mdio = -1;
   }
 
@@ -1148,8 +1313,17 @@ uint16_t ETHClass::linkSpeed() const {
     return 0;
   }
   eth_speed_t link_speed;
-  esp_eth_ioctl(_eth_handle, ETH_CMD_G_SPEED, &link_speed);
-  return (link_speed == ETH_SPEED_10M) ? 10 : 100;
+  if (esp_eth_ioctl(_eth_handle, ETH_CMD_G_SPEED, &link_speed) != ESP_OK) {
+    return 0;
+  }
+  switch (link_speed) {
+    case ETH_SPEED_10M:  return 10;
+    case ETH_SPEED_100M: return 100;
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+    case ETH_SPEED_1000M: return 1000;
+#endif
+    default: return 0;
+  }
 }
 
 bool ETHClass::_setLinkSpeed(uint16_t speed) {
@@ -1157,6 +1331,9 @@ bool ETHClass::_setLinkSpeed(uint16_t speed) {
     return false;
   }
   eth_speed_t link_speed = (speed == 10) ? ETH_SPEED_10M : ETH_SPEED_100M;
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+  link_speed = (speed == 1000) ? ETH_SPEED_1000M : link_speed;
+#endif
   esp_err_t err = esp_eth_ioctl(_eth_handle, ETH_CMD_S_SPEED, &link_speed);
   if (err != ESP_OK) {
     log_e("Failed to set link speed: 0x%x: %s", err, esp_err_to_name(err));
@@ -1165,8 +1342,12 @@ bool ETHClass::_setLinkSpeed(uint16_t speed) {
 }
 
 bool ETHClass::setLinkSpeed(uint16_t speed) {
-  if (speed != 10 && speed != 100) {
-    log_e("Ethernet currently supports only 10 or 100 Mbps link speed");
+  if (speed != 10 && speed != 100
+#if CONFIG_SOC_EMAC_SUPPORT_1000M
+      && speed != 1000
+#endif
+  ) {
+    log_e("Unsupported link speed: %d Mbps", speed);
     return false;
   }
   if (_eth_started) {
@@ -1260,7 +1441,7 @@ size_t ETHClass::printDriverInfo(Print &out) const {
   if (autoNegotiation()) {
     bytes += out.print(",AUTO");
   }
-  bytes += out.printf(",ADDR:0x%lX", phyAddr());
+  bytes += out.printf(",ADDR:0x%" PRIX32, phyAddr());
   return bytes;
 }
 

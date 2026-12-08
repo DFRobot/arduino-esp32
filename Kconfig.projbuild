@@ -277,6 +277,11 @@ config ARDUINO_SELECTIVE_ESP_SR
     depends on ARDUINO_SELECTIVE_COMPILATION
     default y
 
+config ARDUINO_SELECTIVE_ESP_Video
+    bool "Enable ESP-Video"
+    depends on ARDUINO_SELECTIVE_COMPILATION
+    default y
+
 config ARDUINO_SELECTIVE_EEPROM
     bool "Enable EEPROM"
     depends on ARDUINO_SELECTIVE_COMPILATION
@@ -415,6 +420,11 @@ config ARDUINO_SELECTIVE_WiFiProv
 config ARDUINO_SELECTIVE_BLE
     bool "Enable BLE"
     depends on ARDUINO_SELECTIVE_COMPILATION
+    default y
+
+config ARDUINO_SELECTIVE_BLEAudio
+    bool "Enable BLEAudio"
+    depends on ARDUINO_SELECTIVE_COMPILATION && ARDUINO_SELECTIVE_BLE
     default y
 
 config ARDUINO_SELECTIVE_BluetoothSerial

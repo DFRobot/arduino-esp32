@@ -1,4 +1,4 @@
-// Copyright 2024 Espressif Systems (Shanghai) PTE LTD
+// Copyright 2026 Espressif Systems (Shanghai) PTE LTD
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,6 +44,14 @@ void setup() {
   // Init button switch
   pinMode(button, INPUT_PULLUP);
 
+  // Initialize Zigbee stack as end device
+  if (!Zigbee.role(ZIGBEE_END_DEVICE)) {
+    Serial.println("Zigbee failed to init!");
+    Serial.println("Rebooting...");
+    delay(1000);
+    ESP.restart();
+  }
+
   // Optional: set Zigbee device name and model
   zbCarbonDioxideSensor.setManufacturerAndModel("Espressif", "ZigbeeCarbonDioxideSensor");
 
@@ -54,7 +62,7 @@ void setup() {
   Zigbee.addEndpoint(&zbCarbonDioxideSensor);
 
   Serial.println("Starting Zigbee...");
-  // When all EPs are registered, start Zigbee in End Device mode
+  // When all EPs are registered, start Zigbee
   if (!Zigbee.begin()) {
     Serial.println("Zigbee failed to start!");
     Serial.println("Rebooting...");
@@ -83,7 +91,7 @@ void loop() {
   if (!(timeCounter++ % 20)) {  // delaying for 100ms x 20 = 2s
     // Read sensor value - here is chip temperature used + 300 as a dummy value for demonstration
     uint16_t carbon_dioxide_value = 300 + (uint16_t)temperatureRead();
-    Serial.printf("Updating carbon dioxide sensor value to %d ppm\r\n", carbon_dioxide_value);
+    Serial.printf("Updating carbon dioxide sensor value to %u ppm\r\n", carbon_dioxide_value);
     zbCarbonDioxideSensor.setCarbonDioxide(carbon_dioxide_value);
   }
 

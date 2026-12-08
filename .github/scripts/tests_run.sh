@@ -2,7 +2,43 @@
 
 # Source centralized SoC configuration
 SCRIPTS_DIR_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPTS_DIR_CONFIG/../.." && pwd)"
 source "${SCRIPTS_DIR_CONFIG}/socs_config.sh"
+
+# Activate virtual environment if it exists in tests/ or repo root (tests/ takes priority)
+if [ -d "$REPO_ROOT/tests/.venv" ]; then
+    source "$REPO_ROOT/tests/.venv/bin/activate"
+    echo "Using virtual environment from $REPO_ROOT/tests/.venv"
+elif [ -d "$REPO_ROOT/.venv" ]; then
+    source "$REPO_ROOT/.venv/bin/activate"
+    echo "Using virtual environment from $REPO_ROOT/.venv"
+fi
+
+USAGE="
+USAGE:
+    ${0} -s sketch_name <run_opts>
+        Example: ${0} -s hello_world -t esp32
+    ${0} -s sketch1,sketch2 -t target1,target2
+        Example: ${0} -s hello_world,gpio -t esp32,esp32s3
+    ${0} -s ble -t esp32s31|esp32s31
+        Mixed-target multi-DUT: device0 and device1 for the listed SoCs.
+        Requires ESPPORT1 and ESPPORT2.
+    ${0} -c -type <test_type> <chunk_run_opts>
+        Example: ${0} -c -type validation -t esp32 -i 0 -m 15
+
+    Options:
+        -e                 Erase flash before running
+        --skip-autoflash   Do not flash (binaries already on the DUT)
+        --no-retry         Do not rerun pytest when the first attempt fails
+        --skip-rerun       Alias for --no-retry
+        -type <type>       Test type directory under tests/ (e.g. validation)
+        -wifi-ssid <ssid>
+        -wifi-password <password>
+        -h                 Show this help
+
+    If no -t target is specified, runs for all TEST_TARGETS
+    If no -s sketch is specified, runs all sketches (chunk mode)
+"
 
 # Check if a test is a multi-device test
 function is_multi_device_test {
@@ -28,22 +64,47 @@ function run_multi_device_test {
     local result=0
     local error=0
     local devices
+    local dut_targets=()
+    local is_mixed=0
+    local report_target
+    local pytest_target
 
     test_name=$(basename "$test_dir")
     test_type=$(basename "$(dirname "$test_dir")")
 
+    IFS='|' read -ra dut_targets <<< "$target"
+    if [ ${#dut_targets[@]} -gt 1 ]; then
+        is_mixed=1
+    fi
+
+    # Filesystem-safe join for report paths / junit names (esp32s31_esp32c6)
+    report_target="${target//|/_}"
+
     printf "\033[95mRunning multi-device test: %s\033[0m\n" "$test_name"
 
-    # Check platform support
+    # Honor ci.yml disables before the Wokwi/QEMU hard error. Those platforms
+    # cannot run multi-DUT tests, but a test that opts out must be a skip.
     if [ -f "$test_dir/ci.yml" ]; then
-        is_target=$(yq eval ".targets.${target}" "$test_dir/ci.yml" 2>/dev/null)
+        local selected_platform
         selected_platform=$(yq eval ".platforms.${platform}" "$test_dir/ci.yml" 2>/dev/null)
-
-        if [[ $is_target == "false" ]] || [[ $selected_platform == "false" ]]; then
+        if [[ $selected_platform == "false" ]]; then
             printf "\033[93mSkipping %s test for %s, platform: %s\033[0m\n" "$test_name" "$target" "$platform"
             printf "\n\n\n"
             return 0
         fi
+
+        local soc
+        for soc in "${dut_targets[@]}"; do
+            local is_target
+            local platform_target
+            is_target=$(yq eval ".targets.${soc}" "$test_dir/ci.yml" 2>/dev/null)
+            platform_target=$(yq eval ".platforms.${platform}.${soc}" "$test_dir/ci.yml" 2>/dev/null)
+            if [[ $is_target == "false" ]] || [[ $platform_target == "false" ]]; then
+                printf "\033[93mSkipping %s test for %s, platform: %s (disabled for %s)\033[0m\n" "$test_name" "$target" "$platform" "$soc"
+                printf "\n\n\n"
+                return 0
+            fi
+        done
     fi
 
     if [ $platform == "wokwi" ]; then
@@ -60,15 +121,6 @@ function run_multi_device_test {
     if [[ -z "$devices" ]]; then
         echo "ERROR: No devices found in multi_device configuration for $test_name"
         return 1
-    fi
-
-    # Determine number of FQBN configurations (same logic as build side)
-    local fqbn_len=0
-    if [ "$options" -eq 0 ] && [ -f "$test_dir/ci.yml" ]; then
-        fqbn_len=$(yq eval ".fqbn.${target} | length" "$test_dir/ci.yml" 2>/dev/null || echo 0)
-    fi
-    if [ "$fqbn_len" -eq 0 ]; then
-        fqbn_len=1
     fi
 
     # Verify ports are set for multi-device tests
@@ -92,41 +144,78 @@ function run_multi_device_test {
         return 1
     fi
 
-    # Build embedded-services argument
+    if [ $is_mixed -eq 1 ] && [ ${#dut_targets[@]} -ne "$device_count" ]; then
+        echo "ERROR: Mixed target '$target' has ${#dut_targets[@]} SoCs but $test_name has $device_count devices"
+        return 1
+    fi
+
+    # Same-target: duplicate the single SoC for every device
+    if [ $is_mixed -eq 0 ]; then
+        local single="${dut_targets[0]}"
+        dut_targets=()
+        for ((i=0; i<device_count; i++)); do
+            dut_targets+=("$single")
+        done
+    fi
+
+    # FQBN matrix: same-target keeps multi-FQBN; mixed uses a single default config
+    local fqbn_len=0
+    local fqbn_lookup="${dut_targets[0]}"
+    if [ $is_mixed -eq 0 ] && [ "$options" -eq 0 ] && [ -f "$test_dir/ci.yml" ]; then
+        fqbn_len=$(yq eval ".fqbn.${fqbn_lookup} | length" "$test_dir/ci.yml" 2>/dev/null || echo 0)
+    fi
+    if [ "$fqbn_len" -eq 0 ]; then
+        fqbn_len=1
+    fi
+
+    # Build embedded-services and pytest --target (pipe-separated per DUT)
     local services="esp,arduino"
+    pytest_target="${dut_targets[0]}"
     for ((s=1; s<device_count; s++)); do
         services="$services|esp,arduino"
+        pytest_target="$pytest_target|${dut_targets[$s]}"
     done
     local extra_args=("--embedded-services" "$services")
 
-    # Loop over FQBN configurations (one run per FQBN)
+    local ports=("${ESPPORT1}" "${ESPPORT2}")
+
+    # Loop over FQBN configurations (one run per FQBN; mixed always fqbn_len=1)
     for fqbn_idx in $(seq 0 $((fqbn_len - 1))); do
         local fqbn="Default"
         if [ "$fqbn_len" -ne 1 ]; then
-            fqbn=$(yq eval ".fqbn.${target} | sort | .[${fqbn_idx}]" "$test_dir/ci.yml" 2>/dev/null)
+            fqbn=$(yq eval ".fqbn.${fqbn_lookup} | sort | .[${fqbn_idx}]" "$test_dir/ci.yml" 2>/dev/null)
         elif [ -f "$test_dir/ci.yml" ]; then
             local has_fqbn
-            has_fqbn=$(yq eval ".fqbn.${target}" "$test_dir/ci.yml" 2>/dev/null)
+            has_fqbn=$(yq eval ".fqbn.${fqbn_lookup}" "$test_dir/ci.yml" 2>/dev/null)
             if [ "$has_fqbn" != "null" ]; then
-                fqbn=$(yq eval ".fqbn.${target} | .[0]" "$test_dir/ci.yml" 2>/dev/null)
+                fqbn=$(yq eval ".fqbn.${fqbn_lookup} | .[0]" "$test_dir/ci.yml" 2>/dev/null)
             fi
         fi
 
-        printf "\033[95mRunning multi-device test: %s -- Config: %s\033[0m\n" "$test_name" "$fqbn"
+        printf "\033[95mRunning multi-device test: %s -- Config: %s -- Targets: %s\033[0m\n" "$test_name" "$fqbn" "$pytest_target"
 
-        # Build the build-dir argument for pytest-embedded
+        # Build the build-dir argument for pytest-embedded (per-DUT SoC path)
         local build_dirs=""
         local dev_idx=0
         local sketch_name
         local build_dir
         local sdkconfig_path
         local compiled_target
+        local device_target
         for device in $devices; do
-            sketch_name=$(yq eval ".multi_device.$device" "$test_dir/ci.yml" 2>/dev/null)
-            if [ "$fqbn_len" -eq 1 ]; then
-                build_dir="$HOME/.arduino/tests/$target/${test_name}/${sketch_name}/build.tmp"
+            device_target="${dut_targets[$dev_idx]}"
+            # multi_device values can be a scalar (sketch name) or a map with a "sketch" key
+            local device_type
+            device_type=$(yq eval ".multi_device.$device | type" "$test_dir/ci.yml" 2>/dev/null)
+            if [ "$device_type" == "!!map" ]; then
+                sketch_name=$(yq eval ".multi_device.$device.sketch" "$test_dir/ci.yml" 2>/dev/null)
             else
-                build_dir="$HOME/.arduino/tests/$target/${test_name}/${sketch_name}/build${fqbn_idx}.tmp"
+                sketch_name=$(yq eval ".multi_device.$device" "$test_dir/ci.yml" 2>/dev/null)
+            fi
+            if [ "$fqbn_len" -eq 1 ]; then
+                build_dir="$HOME/.arduino/tests/$device_target/${test_name}/${sketch_name}/build.tmp"
+            else
+                build_dir="$HOME/.arduino/tests/$device_target/${test_name}/${sketch_name}/build${fqbn_idx}.tmp"
             fi
 
             if [ ! -d "$build_dir" ]; then
@@ -138,8 +227,8 @@ function run_multi_device_test {
             sdkconfig_path="$build_dir/sdkconfig"
             if [ -f "$sdkconfig_path" ]; then
                 compiled_target=$(grep -E "CONFIG_IDF_TARGET=" "$sdkconfig_path" | cut -d'"' -f2)
-                if [ "$compiled_target" != "$target" ]; then
-                    printf "\033[91mError: Device %s compiled for %s, expected %s\033[0m\n" "$device" "$compiled_target" "$target"
+                if [ "$compiled_target" != "$device_target" ]; then
+                    printf "\033[91mError: Device %s compiled for %s, expected %s\033[0m\n" "$device" "$compiled_target" "$device_target"
                     return 1
                 fi
             fi
@@ -153,16 +242,19 @@ function run_multi_device_test {
         done
 
         if [ "$erase_flash" -eq 1 ]; then
-            esptool -c "$target" erase-flash
+            for ((e=0; e<device_count; e++)); do
+                esptool -c "${dut_targets[$e]}" -p "${ports[$e]}" erase-flash
+            done
         fi
 
         # Report file: for multi-FQBN use indexed name like regular tests
         local report_file
         if [ "$fqbn_len" -eq 1 ]; then
-            report_file="$test_dir/$target/$test_name.xml"
+            report_file="$test_dir/$report_target/$test_name.xml"
         else
-            report_file="$test_dir/$target/$test_name${fqbn_idx}.xml"
+            report_file="$test_dir/$report_target/$test_name${fqbn_idx}.xml"
         fi
+        mkdir -p "$(dirname "$report_file")"
 
         # Build pytest command as an array to properly handle arguments
         local pytest_cmd=(
@@ -170,9 +262,9 @@ function run_multi_device_test {
             --count "$device_count"
             --build-dir "$build_dirs"
             --port "${ESPPORT1}|${ESPPORT2}"
-            --target "$target"
+            --target "$pytest_target"
             --junit-xml="$report_file"
-            -o "junit_suite_name=${test_type}_${platform}_${target}_${test_name}${fqbn_idx}"
+            -o "junit_suite_name=${test_type}_${platform}_${report_target}_${test_name}${fqbn_idx}"
             "${extra_args[@]}"
         )
 
@@ -181,6 +273,9 @@ function run_multi_device_test {
         fi
         if [ -n "$wifi_password" ]; then
             pytest_cmd+=(--wifi-password "$wifi_password")
+        fi
+        if [ "$skip_autoflash" -eq 1 ]; then
+            pytest_cmd+=(--skip-autoflash y)
         fi
 
         result=0
@@ -193,24 +288,59 @@ function run_multi_device_test {
         printf "\n"
 
         if [ $result -ne 0 ]; then
-            result=0
-            printf "\033[95mRetrying test: %s -- Config: %s\033[0m\n" "$test_name" "$fqbn"
-            printf "\033[95m%s\033[0m\n" "${pytest_cmd[*]}"
-
-            set +e
-            "${pytest_cmd[@]}"
-            result=$?
-            set -e
-            printf "\n"
-
-            if [ $result -ne 0 ]; then
-                printf "\033[91mFailed test: %s -- Config: %s\033[0m\n\n" "$test_name" "$fqbn"
+            if [ "${skip_retry:-0}" -eq 1 ]; then
+                printf "\033[91mFailed test: %s -- Config: %s (retry skipped)\033[0m\n\n" "$test_name" "$fqbn"
                 error=$result
+            else
+                result=0
+                printf "\033[95mRetrying test: %s -- Config: %s\033[0m\n" "$test_name" "$fqbn"
+                printf "\033[95m%s\033[0m\n" "${pytest_cmd[*]}"
+
+                set +e
+                "${pytest_cmd[@]}"
+                result=$?
+                set -e
+                printf "\n"
+
+                if [ $result -ne 0 ]; then
+                    printf "\033[91mFailed test: %s -- Config: %s\033[0m\n\n" "$test_name" "$fqbn"
+                    error=$result
+                fi
             fi
         fi
     done
 
     return $error
+}
+
+function generate_wokwi_toml {
+    local sketchdir=$1
+    local build_dir=$2
+    local sketchname=$3
+    local toml_file="$sketchdir/wokwi.toml"
+
+    local rel_build_dir
+    rel_build_dir=$(python3 -c "import os.path; print(os.path.relpath('$build_dir', '$sketchdir'))")
+
+    {
+        echo "[wokwi]"
+        echo "version = 1"
+        echo "elf = '$rel_build_dir/$sketchname.ino.elf'"
+        echo "firmware = '$rel_build_dir/$sketchname.ino.merged.bin'"
+    } > "$toml_file"
+
+    if [ -d "$sketchdir/chips" ]; then
+        for chip_json in "$sketchdir/chips/"*.chip.json; do
+            [ -f "$chip_json" ] || continue
+            chip_name=$(basename "$chip_json" .chip.json)
+            {
+                echo ""
+                echo "[[chip]]"
+                echo "name = '$chip_name'"
+                echo "binary = 'chips/$chip_name.chip.wasm'"
+            } >> "$toml_file"
+        done
+    fi
 }
 
 function run_test {
@@ -249,8 +379,9 @@ function run_test {
         # If the target or platform is listed as false, skip the sketch. Otherwise, include it.
         is_target=$(yq eval ".targets.${target}" "$sketchdir"/ci.yml 2>/dev/null)
         selected_platform=$(yq eval ".platforms.${platform}" "$sketchdir"/ci.yml 2>/dev/null)
+        platform_target=$(yq eval ".platforms.${platform}.${target}" "$sketchdir"/ci.yml 2>/dev/null)
 
-        if [[ $is_target == "false" ]] || [[ $selected_platform == "false" ]]; then
+        if [[ $is_target == "false" ]] || [[ $selected_platform == "false" ]] || [[ $platform_target == "false" ]]; then
             printf "\033[93mSkipping %s test for %s, platform: %s\033[0m\n" "$sketchname" "$target" "$platform"
             printf "\n\n\n"
             return 0
@@ -301,10 +432,21 @@ function run_test {
         fi
 
         if [ $platform == "wokwi" ]; then
+            # Check if target is supported by Wokwi
+            if ! is_wokwi_supported "$target"; then
+                printf "\033[93mSkipping %s: unsupported Wokwi target %s\033[0m\n" "$sketchname" "$target"
+                printf "\n\n\n"
+                return 0
+            fi
+
             extra_args=("--target" "$target" "--embedded-services" "arduino,wokwi")
             if [[ -f "$sketchdir/diagram.$target.json" ]]; then
                 extra_args+=("--wokwi-diagram" "$sketchdir/diagram.$target.json")
             fi
+            if [[ "$target" == "esp32p4" ]] && [[ "${CI:-false}" != "true" ]]; then
+                extra_args+=("--wokwi-usb-serial-jtag" "true")
+            fi
+            generate_wokwi_toml "$sketchdir" "$build_dir" "$sketchname"
         elif [ $platform == "qemu" ]; then
             PATH=$HOME/qemu/bin:$PATH
             extra_args=("--embedded-services" "qemu" "--qemu-image-path" "$build_dir/$sketchname.ino.merged.bin")
@@ -346,6 +488,9 @@ function run_test {
         if [ -n "$wifi_password" ]; then
             pytest_cmd+=(--wifi-password "$wifi_password")
         fi
+        if [ "$skip_autoflash" -eq 1 ]; then
+            pytest_cmd+=(--skip-autoflash y)
+        fi
 
         result=0
         printf "\033[95m%s\033[0m\n" "${pytest_cmd[*]}"
@@ -355,17 +500,26 @@ function run_test {
         set -e
         printf "\n"
         if [ $result -ne 0 ]; then
-            result=0
-            printf "\033[95mRetrying test: %s -- Config: %s\033[0m\n" "$sketchname" "$i"
-            printf "\033[95m%s\033[0m\n" "${pytest_cmd[*]}"
-            set +e
-            "${pytest_cmd[@]}"
-            result=$?
-            set -e
-            printf "\n"
-            if [ $result -ne 0 ]; then
-                printf "\033[91mFailed test: %s -- Config: %s\033[0m\n\n" "$sketchname" "$i"
+            if [ "${skip_retry:-0}" -eq 1 ]; then
+                printf "\033[91mFailed test: %s -- Config: %s (retry skipped)\033[0m\n\n" "$sketchname" "$i"
                 error=$result
+            else
+                result=0
+                if [ $platform == "wokwi" ]; then
+                    # Give the simulation server time to recover from transient connection drops
+                    sleep 10
+                fi
+                printf "\033[95mRetrying test: %s -- Config: %s\033[0m\n" "$sketchname" "$i"
+                printf "\033[95m%s\033[0m\n" "${pytest_cmd[*]}"
+                set +e
+                "${pytest_cmd[@]}"
+                result=$?
+                set -e
+                printf "\n"
+                if [ $result -ne 0 ]; then
+                    printf "\033[91mFailed test: %s -- Config: %s\033[0m\n\n" "$sketchname" "$i"
+                    error=$result
+                fi
             fi
         fi
     done
@@ -379,6 +533,8 @@ platform="hardware"
 chunk_run=0
 options=0
 erase=0
+skip_autoflash=0
+skip_retry=0
 wifi_ssid=""
 wifi_password=""
 
@@ -395,6 +551,18 @@ else
   ESPPORT="/dev/ttyUSB0"
   ESPPORT1="/dev/ttyUSB0"
   ESPPORT2="/dev/ttyUSB1"
+fi
+
+if [ -n "${WIFI_SSID}" ]; then
+  wifi_ssid="${WIFI_SSID}"
+elif [ -n "${RUNNER_WIFI_SSID}" ]; then
+  wifi_ssid="${RUNNER_WIFI_SSID}"
+fi
+
+if [ -n "${WIFI_PASSWORD}" ]; then
+  wifi_password="${WIFI_PASSWORD}"
+elif [ -n "${RUNNER_WIFI_PASSWORD}" ]; then
+  wifi_password="${RUNNER_WIFI_PASSWORD}"
 fi
 
 while [ -n "$1" ]; do
@@ -438,6 +606,12 @@ while [ -n "$1" ]; do
     -e )
         erase=1
         ;;
+    --skip-autoflash )
+        skip_autoflash=1
+        ;;
+    --no-retry | --skip-rerun )
+        skip_retry=1
+        ;;
     -h )
         echo "$USAGE"
         exit 0
@@ -471,6 +645,13 @@ if [ -n "$sketch" ]; then
     IFS=',' read -ra sketches_to_run <<< "$sketch"
 fi
 
+# Select the appropriate default target list based on platform
+case "$platform" in
+    wokwi)   default_targets=("${WOKWI_TEST_TARGETS[@]}") ;;
+    qemu)    default_targets=("${QEMU_TEST_TARGETS[@]}") ;;
+    *)       default_targets=("${BUILD_TEST_TARGETS[@]}") ;;
+esac
+
 # Handle default target and sketch logic
 if [ -z "$target" ] && [ -z "$sketch" ]; then
     # No target or sketch specified - run all sketches for all targets
@@ -483,12 +664,12 @@ if [ -z "$target" ] && [ -z "$sketch" ]; then
     if [ -z "$chunk_max" ]; then
         chunk_max=1
     fi
-    targets_to_run=("${BUILD_TEST_TARGETS[@]}")
+    targets_to_run=("${default_targets[@]}")
     sketches_to_run=()
 elif [ -z "$target" ]; then
     # No target specified, but sketch(es) specified - run sketches for all targets
     echo "No target specified, running sketch(es) '${sketches_to_run[*]}' for all targets"
-    targets_to_run=("${BUILD_TEST_TARGETS[@]}")
+    targets_to_run=("${default_targets[@]}")
 elif [ -z "$sketch" ]; then
     # No sketch specified, but target(s) specified - run all sketches for targets
     echo "No sketch specified, running all sketches for target(s) '${targets_to_run[*]}'"
@@ -509,10 +690,13 @@ fi
 
 source "${SCRIPTS_DIR}/tests_utils.sh"
 
+# ci.yml parsing relies on mikefarah/yq (yq-go); fail early with a clear message.
+require_yq_go || exit 1
+
 # If sketch is provided and test type is not, test type is inferred from the sketch path
 if [[ $test_type == "all" ]] || [[ -z $test_type ]]; then
     if [ ${#sketches_to_run[@]} -eq 1 ]; then
-        detect_test_type_and_folder "$sketch"
+        detect_test_type_and_folder "$sketch" || exit 1
     else
         test_folder="$PWD/tests"
     fi
@@ -520,10 +704,14 @@ else
     test_folder="$PWD/tests/$test_type"
 fi
 
-# Loop through all targets to run
+# Loop through all targets to run (each entry may be a SoC or a pipe-separated mixed pair)
 error_code=0
 for current_target in "${targets_to_run[@]}"; do
     echo "Running for target: $current_target"
+    is_mixed_target=0
+    if [[ "$current_target" == *"|"* ]]; then
+        is_mixed_target=1
+    fi
 
     if [ $chunk_run -eq 0 ]; then
         # Run specific sketches
@@ -532,13 +720,10 @@ for current_target in "${targets_to_run[@]}"; do
 
             # Find test folder for this sketch if needed
             if [[ $test_type == "all" ]] || [[ -z $test_type ]]; then
-                tmp_sketch_path=$(find tests -name "$current_sketch".ino)
-                if [ -z "$tmp_sketch_path" ]; then
-                    echo "ERROR: Sketch $current_sketch not found"
+                if ! detect_test_type_and_folder "$current_sketch"; then
                     continue
                 fi
-                sketch_test_type=$(basename "$(dirname "$(dirname "$tmp_sketch_path")")")
-                sketch_test_folder="$PWD/tests/$sketch_test_type"
+                sketch_test_folder="$test_folder"
             else
                 sketch_test_folder="$test_folder"
             fi
@@ -548,6 +733,9 @@ for current_target in "${targets_to_run[@]}"; do
             if [ -d "$test_dir" ] && [ "$(is_multi_device_test "$test_dir")" -eq 1 ]; then
                 run_multi_device_test "$current_target" "$test_dir" $options $erase
                 current_exit_code=$?
+            elif [ $is_mixed_target -eq 1 ]; then
+                echo "ERROR: Mixed target '$current_target' is only valid for multi-device tests (got: $current_sketch)"
+                current_exit_code=1
             else
                 run_test "$current_target" "$sketch_test_folder"/"$current_sketch"/"$current_sketch".ino $options $erase
                 current_exit_code=$?
@@ -557,6 +745,26 @@ for current_target in "${targets_to_run[@]}"; do
             fi
         done
     else
+        if [ $is_mixed_target -eq 1 ]; then
+            # Mixed-target chunk mode: only multi-device tests
+            target_error=0
+            if [ -d "$test_folder" ]; then
+                for test_dir in "$test_folder"/*; do
+                    if [ -d "$test_dir" ] && [ "$(is_multi_device_test "$test_dir")" -eq 1 ]; then
+                        exit_code=0
+                        run_multi_device_test "$current_target" "$test_dir" $options $erase || exit_code=$?
+                        if [ $exit_code -ne 0 ]; then
+                            target_error=$exit_code
+                        fi
+                    fi
+                done
+            fi
+            if [ $target_error -ne 0 ]; then
+                error_code=$target_error
+            fi
+            continue
+        fi
+
         if [ "$chunk_max" -le 0 ]; then
             echo "ERROR: Chunks count must be positive number"
             exit 1

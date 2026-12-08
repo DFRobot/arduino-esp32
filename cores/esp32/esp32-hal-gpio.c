@@ -29,8 +29,17 @@
 
 // It fixes lack of pin definition for S3 and for any future SoC
 // this function works for ESP32, ESP32-S2 and ESP32-S3 - including the C3, it will return -1 for any pin
+#if SOC_TOUCH_SENSOR_SUPPORTED && !defined(SOC_TOUCH_SENSOR_NUM)
+// ESP-IDF 6 dropped SOC_TOUCH_SENSOR_NUM; esp32-hal-touch-ng.c derives it the same way.
+#define SOC_TOUCH_SENSOR_NUM (SOC_TOUCH_MAX_CHAN_ID + 1)
+#endif
+
 #if SOC_TOUCH_SENSOR_NUM > 0
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include "hal/touch_sensor_periph.h"
+#else
 #include "soc/touch_sensor_periph.h"
+#endif
 
 int8_t digitalPinToTouchChannel(uint8_t pin) {
   if (pin < SOC_GPIO_PIN_COUNT) {
@@ -53,7 +62,16 @@ int8_t digitalPinToTouchChannel(uint8_t pin) {
 #endif
 
 #ifdef SOC_ADC_SUPPORTED
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include "hal/adc_periph.h"
+#else
 #include "soc/adc_periph.h"
+#endif
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#include "hal/adc_ll.h"
+#define SOC_ADC_MAX_CHANNEL_NUM ADC_LL_MAX_CHANNEL_NUM
+#endif
 
 int8_t digitalPinToAnalogChannel(uint8_t pin) {
   uint8_t channel = 0;
@@ -111,14 +129,14 @@ extern void ARDUINO_ISR_ATTR __pinMode(uint8_t pin, uint8_t mode) {
 #endif
 
   if (pin >= SOC_GPIO_PIN_COUNT) {
-    log_e("Invalid IO %i selected", pin);
+    log_e("Invalid IO %u selected", pin);
     return;
   }
 
   if (perimanGetPinBus(pin, ESP32_BUS_TYPE_GPIO) == NULL) {
     perimanSetBusDeinit(ESP32_BUS_TYPE_GPIO, gpioDetachBus);
     if (!perimanClearPinBus(pin)) {
-      log_e("Deinit of previous bus from IO %i failed", pin);
+      log_e("Deinit of previous bus from IO %u failed", pin);
       return;
     }
   }
@@ -150,7 +168,7 @@ extern void ARDUINO_ISR_ATTR __pinMode(uint8_t pin, uint8_t mode) {
     }
   }
   if (gpio_config(&conf) != ESP_OK) {
-    log_e("IO %i config failed", pin);
+    log_e("IO %u config failed", pin);
     return;
   }
   if (perimanGetPinBus(pin, ESP32_BUS_TYPE_GPIO) == NULL) {
@@ -178,7 +196,7 @@ extern void ARDUINO_ISR_ATTR __digitalWrite(uint8_t pin, uint8_t val) {
   if (perimanGetPinBus(pin, ESP32_BUS_TYPE_GPIO) != NULL) {
     gpio_set_level((gpio_num_t)pin, val);
   } else {
-    log_e("IO %i is not set as GPIO. Execute digitalMode(%i, OUTPUT) first.", pin, pin);
+    log_e("IO %u is not set as GPIO. Execute pinMode(%u, OUTPUT) first.", pin, pin);
   }
 }
 
@@ -190,7 +208,7 @@ extern int ARDUINO_ISR_ATTR __digitalRead(uint8_t pin) {
 #endif  // RGB_BUILTIN
   // This work when the pin is set as GPIO and in INPUT mode. For all other pin functions, it may return inconsistent response
   if (perimanGetPinBus(pin, ESP32_BUS_TYPE_GPIO) == NULL) {
-    log_w("IO %i is not set as GPIO. digitalRead() may return an inconsistent value.", pin);
+    log_w("IO %u is not set as GPIO. digitalRead() may return an inconsistent value.", pin);
   }
   return gpio_get_level((gpio_num_t)pin);
 }
@@ -221,7 +239,7 @@ extern void __attachInterruptFunctionalArg(uint8_t pin, voidFuncPtrArg userFunc,
     interrupt_initialized = (err == ESP_OK) || (err == ESP_ERR_INVALID_STATE);
   }
   if (!interrupt_initialized) {
-    log_e("IO %i ISR Service Failed To Start", pin);
+    log_e("IO %u ISR Service Failed To Start", pin);
     return;
   }
 

@@ -51,6 +51,7 @@ NetworkClientSecure::NetworkClientSecure() {
   _psKey = NULL;
   next = NULL;
   _alpn_protos = NULL;
+  _cipher_list = NULL;
   _use_ca_bundle = false;
 }
 
@@ -84,6 +85,8 @@ NetworkClientSecure::NetworkClientSecure(int sock) {
   _psKey = NULL;
   next = NULL;
   _alpn_protos = NULL;
+  _use_ca_bundle = false;
+  _cipher_list = NULL;
 }
 
 NetworkClientSecure::~NetworkClientSecure() {
@@ -102,6 +105,7 @@ void NetworkClientSecure::stop() {
   stop_ssl_socket(sslclient.get());
 
   _connected = false;
+  _sse = false;
   sslclient->peek_buf = -1;
   _lastReadTimeout = 0;
   _lastWriteTimeout = 0;
@@ -137,7 +141,7 @@ int NetworkClientSecure::connect(IPAddress ip, uint16_t port, const char *CA_cer
 
 int NetworkClientSecure::connect(const char *host, uint16_t port, const char *CA_cert, const char *cert, const char *private_key) {
   IPAddress address;
-  if (!Network.hostByName(host, address)) {
+  if (Network.hostByName(host, address) != 1) {
     return 0;
   }
 
@@ -145,7 +149,9 @@ int NetworkClientSecure::connect(const char *host, uint16_t port, const char *CA
 }
 
 int NetworkClientSecure::connect(IPAddress ip, uint16_t port, const char *host, const char *CA_cert, const char *cert, const char *private_key) {
-  int ret = start_ssl_client(sslclient.get(), ip, port, host, _timeout, CA_cert, _use_ca_bundle, cert, private_key, NULL, NULL, _use_insecure, _alpn_protos);
+  int ret = start_ssl_client(
+    sslclient.get(), ip, port, host, _timeout, CA_cert, _use_ca_bundle, cert, private_key, NULL, NULL, _use_insecure, _alpn_protos, _cipher_list
+  );
 
   if (ret >= 0 && !_stillinPlainStart) {
     ret = ssl_starttls_handshake(sslclient.get());
@@ -189,11 +195,12 @@ int NetworkClientSecure::connect(const char *host, uint16_t port, const char *ps
   log_v("start_ssl_client with PSK");
 
   IPAddress address;
-  if (!Network.hostByName(host, address)) {
+  if (Network.hostByName(host, address) != 1) {
     return 0;
   }
 
-  int ret = start_ssl_client(sslclient.get(), address, port, host, _timeout, NULL, false, NULL, NULL, pskIdent, psKey, _use_insecure, _alpn_protos);
+  int ret =
+    start_ssl_client(sslclient.get(), address, port, host, _timeout, NULL, false, NULL, NULL, pskIdent, psKey, _use_insecure, _alpn_protos, _cipher_list);
   sslclient->last_error = ret;
   if (ret < 0) {
     log_e("start_ssl_client: connect failed %d", ret);
@@ -332,6 +339,9 @@ void NetworkClientSecure::setInsecure() {
   _private_key = NULL;
   _pskIdent = NULL;
   _psKey = NULL;
+  _use_ca_bundle = false;
+  // Not attach_ssl_certificate_bundle(): it references esp_crt_bundle_attach and would link the CA bundle.
+  sslclient->bundle_attach_cb = NULL;
   _use_insecure = true;
 }
 
@@ -349,11 +359,23 @@ void NetworkClientSecure::setCACertBundle(const uint8_t *bundle, size_t size) {
     esp_crt_bundle_set(bundle, size);
     attach_ssl_certificate_bundle(sslclient.get(), true);
     _use_ca_bundle = true;
+    _use_insecure = false;
   } else {
     esp_crt_bundle_detach(NULL);
     attach_ssl_certificate_bundle(sslclient.get(), false);
     _use_ca_bundle = false;
   }
+}
+
+void NetworkClientSecure::useBuiltinCACertBundle() {
+  if (_ca_cert_free && _CA_cert) {
+    free((void *)_CA_cert);
+    _ca_cert_free = false;
+  }
+  _CA_cert = NULL;
+  attach_ssl_certificate_bundle(sslclient.get(), true);
+  _use_ca_bundle = true;
+  _use_insecure = false;
 }
 
 void NetworkClientSecure::setCertificate(const char *client_ca) {
@@ -453,6 +475,10 @@ void NetworkClientSecure::setHandshakeTimeout(unsigned long handshake_timeout) {
 
 void NetworkClientSecure::setAlpnProtocols(const char **alpn_protos) {
   _alpn_protos = alpn_protos;
+}
+
+void NetworkClientSecure::setCiphers(const int *ciphersuites) {
+  _cipher_list = ciphersuites;
 }
 
 int NetworkClientSecure::fd() const {

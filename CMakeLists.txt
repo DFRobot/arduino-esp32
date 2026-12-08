@@ -6,7 +6,7 @@
 #   idf.py build
 
 set(min_supported_idf_version "5.3.0")
-set(max_supported_idf_version "5.5.99")
+set(max_supported_idf_version "6.2.99")
 set(idf_version "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}")
 
 if ("${idf_version}" AND NOT "$ENV{ARDUINO_SKIP_IDF_VERSION_CHECK}")
@@ -24,6 +24,8 @@ endif()
 
 set(CORE_SRCS
   cores/esp32/base64.cpp
+  cores/esp32/BTAddress.cpp
+  cores/esp32/BTStatus.cpp
   cores/esp32/cbuf.cpp
   cores/esp32/ColorFormat.c
   cores/esp32/chip-debug-report.cpp
@@ -41,6 +43,7 @@ set(CORE_SRCS
   cores/esp32/esp32-hal-matrix.c
   cores/esp32/esp32-hal-misc.c
   cores/esp32/esp32-hal-periman.c
+  cores/esp32/esp32-hal-ldo.c
   cores/esp32/esp32-hal-psram.c
   cores/esp32/esp32-hal-rgb-led.c
   cores/esp32/esp32-hal-sigmadelta.c
@@ -69,9 +72,11 @@ set(CORE_SRCS
   cores/esp32/stdlib_noniso.c
   cores/esp32/Stream.cpp
   cores/esp32/StreamString.cpp
+  cores/esp32/StringUtils.cpp
   cores/esp32/Tone.cpp
   cores/esp32/HWCDC.cpp
   cores/esp32/USB.cpp
+  cores/esp32/USBHost.cpp
   cores/esp32/USBCDC.cpp
   cores/esp32/USBMSC.cpp
   cores/esp32/FirmwareMSC.cpp
@@ -86,13 +91,16 @@ set(ARDUINO_ALL_LIBRARIES
   ArduinoOTA
   AsyncUDP
   BLE
+  BLEAudio
   BluetoothSerial
+  Console
   DNSServer
   EEPROM
   ESP_I2S
   ESP_NOW
   ESP_SR
   ESP_HostedOTA
+  ESP_Video
   ESPmDNS
   Ethernet
   FFat
@@ -100,6 +108,7 @@ set(ARDUINO_ALL_LIBRARIES
   Hash
   HTTPClient
   HTTPUpdate
+  HTTPUpdateServer
   Insights
   LittleFS
   Matter
@@ -129,11 +138,24 @@ set(ARDUINO_LIBRARY_ArduinoOTA_SRCS libraries/ArduinoOTA/src/ArduinoOTA.cpp)
 
 set(ARDUINO_LIBRARY_AsyncUDP_SRCS libraries/AsyncUDP/src/AsyncUDP.cpp)
 
+file(GLOB ARDUINO_LIBRARY_BLE_SRCS
+  libraries/BLE/src/*.cpp
+  libraries/BLE/src/*/*.cpp
+  libraries/BLE/src/*/*.c
+)
+list(SORT ARDUINO_LIBRARY_BLE_SRCS)
+
+file(GLOB ARDUINO_LIBRARY_BLEAudio_SRCS
+  libraries/BLEAudio/src/*.cpp
+  libraries/BLEAudio/src/engine/*.c
+)
+list(SORT ARDUINO_LIBRARY_BLEAudio_SRCS)
+
 set(ARDUINO_LIBRARY_BluetoothSerial_SRCS
-  libraries/BluetoothSerial/src/BluetoothSerial.cpp
-  libraries/BluetoothSerial/src/BTAddress.cpp
-  libraries/BluetoothSerial/src/BTAdvertisedDeviceSet.cpp
-  libraries/BluetoothSerial/src/BTScanResultsSet.cpp)
+  libraries/BluetoothSerial/src/BluetoothSerial.cpp)
+
+set(ARDUINO_LIBRARY_Console_SRCS libraries/Console/src/Console.cpp)
+set(ARDUINO_LIBRARY_Console_REQUIRES console)
 
 set(ARDUINO_LIBRARY_DNSServer_SRCS libraries/DNSServer/src/DNSServer.cpp)
 
@@ -152,6 +174,8 @@ set(ARDUINO_LIBRARY_ESP_SR_SRCS
 set(ARDUINO_LIBRARY_ESP_HostedOTA_SRCS
   libraries/ESP_HostedOTA/src/ESP_HostedOTA.cpp)
 
+set(ARDUINO_LIBRARY_ESP_Video_SRCS libraries/ESP_Video/src/ESP_Video.cpp)
+
 set(ARDUINO_LIBRARY_ESPmDNS_SRCS libraries/ESPmDNS/src/ESPmDNS.cpp)
 
 set(ARDUINO_LIBRARY_Ethernet_SRCS libraries/Ethernet/src/ETH.cpp)
@@ -166,12 +190,13 @@ set(ARDUINO_LIBRARY_Hash_SRCS
   libraries/Hash/src/SHA1Builder.cpp
   libraries/Hash/src/SHA2Builder.cpp
   libraries/Hash/src/SHA3Builder.cpp
+  libraries/Hash/src/HMACBuilder.cpp
   libraries/Hash/src/PBKDF2_HMACBuilder.cpp
   )
 
 set(ARDUINO_LIBRARY_HTTPClient_SRCS libraries/HTTPClient/src/HTTPClient.cpp)
 
-set(ARDUINO_LIBRARY_HTTPUpdate_SRCS libraries/HTTPUpdate/src/HTTPUpdate.cpp)
+set(ARDUINO_LIBRARY_HTTPUpdate_SRCS libraries/HTTPUpdate/src/HTTPUpdate.cpp libraries/HTTPUpdate/src/HTTPUpdateChecksum.cpp)
 
 set(ARDUINO_LIBRARY_Insights_SRCS libraries/Insights/src/Insights.cpp)
 
@@ -182,7 +207,11 @@ set(ARDUINO_LIBRARY_NetBIOS_SRCS libraries/NetBIOS/src/NetBIOS.cpp)
 set(ARDUINO_LIBRARY_OpenThread_SRCS
   libraries/OpenThread/src/OThread.cpp
   libraries/OpenThread/src/OThreadCLI.cpp
-  libraries/OpenThread/src/OThreadCLI_Util.cpp)
+  libraries/OpenThread/src/OThreadUDP.cpp
+  libraries/OpenThread/src/OThreadCoAP.cpp
+  libraries/OpenThread/src/OThreadCLI_Util.cpp
+  libraries/OpenThread/src/OThreadScan.cpp
+  libraries/OpenThread/src/OThreadDNSSD.cpp)
 
 set(ARDUINO_LIBRARY_Matter_SRCS
   libraries/Matter/src/MatterEndpoints/MatterGenericSwitch.cpp
@@ -205,8 +234,16 @@ set(ARDUINO_LIBRARY_Matter_SRCS
   libraries/Matter/src/MatterEndpoints/MatterDimmablePlugin.cpp
   libraries/Matter/src/MatterEndpoints/MatterThermostat.cpp
   libraries/Matter/src/MatterEndpoints/MatterWindowCovering.cpp
+  libraries/Matter/src/MatterEndpoints/MatterLightSensor.cpp
+  libraries/Matter/src/MatterEndpoints/MatterSoilSensor.cpp
+  libraries/Matter/src/MatterEndpoints/MatterWaterHeater.cpp
+  libraries/Matter/src/MatterEndpoints/MatterWaterValve.cpp
   libraries/Matter/src/Matter.cpp
-  libraries/Matter/src/MatterEndPoint.cpp)
+  libraries/Matter/src/MatterHelpers.cpp
+  libraries/Matter/src/MatterButton.cpp
+  libraries/Matter/src/MatterIdentity.cpp
+  libraries/Matter/src/MatterEndPoint.cpp
+  libraries/Matter/src/MatterMemWrap.cpp)
 
 set(ARDUINO_LIBRARY_PPP_SRCS libraries/PPP/src/PPP.cpp)
 
@@ -239,13 +276,26 @@ set(ARDUINO_LIBRARY_Ticker_SRCS libraries/Ticker/src/Ticker.cpp)
 
 set(ARDUINO_LIBRARY_Update_SRCS
   libraries/Update/src/Updater.cpp
+  libraries/Update/src/UpdaterSHA256.cpp
+  libraries/Update/src/UpdaterSHA512.cpp
   libraries/Update/src/HttpsOTAUpdate.cpp
   libraries/Update/src/Updater_Signing.cpp)
 
 set(ARDUINO_LIBRARY_USB_SRCS
+  libraries/USB/src/USBAudioCard.cpp
   libraries/USB/src/USBHID.cpp
+  libraries/USB/src/USBHIDReportMapParse.c
   libraries/USB/src/USBMIDI.cpp
   libraries/USB/src/USBHIDMouse.cpp
+  libraries/USB/src/USBHostHID.cpp
+  libraries/USB/src/USBHostHIDMouse.cpp
+  libraries/USB/src/USBHostHIDGamepad.cpp
+  libraries/USB/src/USBHostHIDKeyboard.cpp
+  libraries/USB/src/USBHostHIDKeyboardDecode.cpp
+  libraries/USB/src/USBHostHIDReportMapDump.cpp
+  libraries/USB/src/USBHostMSC.cpp
+  libraries/USB/src/USBHostSerial.cpp
+  libraries/USB/src/USBMSCFS.cpp
   libraries/USB/src/USBHIDKeyboard.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_da_DK.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_de_DE.cpp
@@ -255,6 +305,7 @@ set(ARDUINO_LIBRARY_USB_SRCS
   libraries/USB/src/keyboardLayout/KeyboardLayout_fr_FR.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_hu_HU.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_it_IT.cpp
+  libraries/USB/src/keyboardLayout/KeyboardLayout_ja_JP.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_pt_BR.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_pt_PT.cpp
   libraries/USB/src/keyboardLayout/KeyboardLayout_sv_SE.cpp
@@ -303,6 +354,7 @@ set(ARDUINO_LIBRARY_Zigbee_SRCS
   libraries/Zigbee/src/ZigbeeCore.cpp
   libraries/Zigbee/src/ZigbeeEP.cpp
   libraries/Zigbee/src/ZigbeeHandlers.cpp
+  libraries/Zigbee/src/ZigbeeOTAFileParser.cpp
   libraries/Zigbee/src/ep/ZigbeeColorDimmableLight.cpp
   libraries/Zigbee/src/ep/ZigbeeColorDimmerSwitch.cpp
   libraries/Zigbee/src/ep/ZigbeeDimmableLight.cpp
@@ -328,40 +380,8 @@ set(ARDUINO_LIBRARY_Zigbee_SRCS
   libraries/Zigbee/src/ep/ZigbeeBinary.cpp
   libraries/Zigbee/src/ep/ZigbeePowerOutlet.cpp
   libraries/Zigbee/src/ep/ZigbeeFanControl.cpp
+  libraries/Zigbee/src/ep/ZigbeeDoorLock.cpp
   libraries/Zigbee/src/ep/ZigbeeMultistate.cpp
-  )
-
-set(ARDUINO_LIBRARY_BLE_SRCS
-  libraries/BLE/src/BLE2901.cpp
-  libraries/BLE/src/BLE2902.cpp
-  libraries/BLE/src/BLE2904.cpp
-  libraries/BLE/src/BLEAddress.cpp
-  libraries/BLE/src/BLEAdvertisedDevice.cpp
-  libraries/BLE/src/BLEAdvertising.cpp
-  libraries/BLE/src/BLEBeacon.cpp
-  libraries/BLE/src/BLECharacteristic.cpp
-  libraries/BLE/src/BLECharacteristicMap.cpp
-  libraries/BLE/src/BLEClient.cpp
-  libraries/BLE/src/BLEDescriptor.cpp
-  libraries/BLE/src/BLEDescriptorMap.cpp
-  libraries/BLE/src/BLEDevice.cpp
-  libraries/BLE/src/BLEEddystoneTLM.cpp
-  libraries/BLE/src/BLEEddystoneURL.cpp
-  libraries/BLE/src/BLEExceptions.cpp
-  libraries/BLE/src/BLEHIDDevice.cpp
-  libraries/BLE/src/BLERemoteCharacteristic.cpp
-  libraries/BLE/src/BLERemoteDescriptor.cpp
-  libraries/BLE/src/BLERemoteService.cpp
-  libraries/BLE/src/BLEScan.cpp
-  libraries/BLE/src/BLESecurity.cpp
-  libraries/BLE/src/BLEServer.cpp
-  libraries/BLE/src/BLEService.cpp
-  libraries/BLE/src/BLEServiceMap.cpp
-  libraries/BLE/src/BLEUtils.cpp
-  libraries/BLE/src/BLEUUID.cpp
-  libraries/BLE/src/BLEValue.cpp
-  libraries/BLE/src/FreeRTOS.cpp
-  libraries/BLE/src/GeneralUtils.cpp
   )
 
 set(ARDUINO_LIBRARIES_SRCS)
@@ -384,8 +404,15 @@ endforeach()
 set(includedirs variants/${CONFIG_ARDUINO_VARIANT}/ cores/esp32/ ${ARDUINO_LIBRARIES_INCLUDEDIRS})
 set(srcs ${CORE_SRCS} ${ARDUINO_LIBRARIES_SRCS})
 set(priv_includes cores/esp32/libb64)
-set(requires spi_flash esp_partition mbedtls wpa_supplicant esp_adc esp_eth http_parser esp_ringbuf esp_driver_gptimer esp_driver_usb_serial_jtag driver esp_http_client esp_https_ota)
-set(priv_requires fatfs nvs_flash app_update spiffs bootloader_support bt esp_hid usb esp_psram ${ARDUINO_LIBRARIES_REQUIRES})
+set(requires spi_flash esp_partition mbedtls wpa_supplicant esp_adc esp_eth http_parser esp_ringbuf esp_driver_gptimer esp_driver_usb_serial_jtag driver esp_http_client esp_https_ota esp_timer)
+set(priv_requires fatfs nvs_flash app_update spiffs bootloader_support bt esp_hid esp_psram ${ARDUINO_LIBRARIES_REQUIRES})
+
+set(min_v6_idf_version "6.0.0")
+if (idf_version VERSION_LESS min_v6_idf_version)
+  list(APPEND priv_requires usb)
+else()
+  list(APPEND requires esp_hal_uart esp_hal_ledc esp_hal_ana_conv esp_hal_gpio esp_hal_i2c esp_hal_gpspi esp_hal_timg esp_driver_i2c esp_driver_ledc esp_driver_sdm esp_driver_tsens esp_driver_rmt esp_driver_i2s esp_driver_uart esp_driver_dac)
+endif()
 
 if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_OpenThread)
   #if(CONFIG_SOC_IEEE802154_SUPPORTED) # Does not work!
@@ -395,7 +422,7 @@ if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_OpenThre
   endif()
 endif()
 
-if(IDF_TARGET STREQUAL "esp32" OR IDF_TARGET STREQUAL "esp32s2" OR IDF_TARGET STREQUAL "esp32s3" OR IDF_TARGET STREQUAL "esp32p4")
+if(IDF_TARGET STREQUAL "esp32" OR IDF_TARGET STREQUAL "esp32s2" OR IDF_TARGET STREQUAL "esp32s3" OR IDF_TARGET STREQUAL "esp32p4" OR IDF_TARGET STREQUAL "esp32s31")
   list(APPEND requires esp_driver_touch_sens)
 endif()
 
@@ -475,6 +502,18 @@ if(CONFIG_OPENTHREAD_ENABLED AND CONFIG_SOC_IEEE802154_SUPPORTED)
     "-u __wrap_otPlatMessagePoolDeinit")
 endif()
 
+# Matter data model: prefer SPIRAM when that heap exists (bypass malloc 4096 rule).
+# C++ mangled names from harvested libespressif__esp_matter.a (nm-confirmed).
+if(CONFIG_ESP_MATTER_ENABLE_DATA_MODEL)
+  idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=_Z21esp_matter_mem_callocjj" APPEND)
+  idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=_Z22esp_matter_mem_reallocPvj" APPEND)
+  idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=_Z19esp_matter_mem_freePv" APPEND)
+  target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-u __wrap__Z21esp_matter_mem_callocjj"
+    "-u __wrap__Z22esp_matter_mem_reallocPvj"
+    "-u __wrap__Z19esp_matter_mem_freePv")
+endif()
+
 # This function adds a dependency on the given component if the component is included into the build.
 function(maybe_add_component component_name)
     idf_build_get_property(components BUILD_COMPONENTS)
@@ -484,7 +523,7 @@ function(maybe_add_component component_name)
     endif()
 endfunction()
 
-if(IDF_TARGET MATCHES "esp32s2|esp32s3|esp32p4" AND CONFIG_TINYUSB_ENABLED)
+if(IDF_TARGET MATCHES "esp32s2|esp32s3|esp32p4|esp32s31" AND CONFIG_TINYUSB_ENABLED)
     maybe_add_component(arduino_tinyusb)
 endif()
 if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_ArduinoOTA)
@@ -495,10 +534,16 @@ if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_ESP_SR)
 endif()
 if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_Matter)
     maybe_add_component(espressif__esp_matter)
+
 endif()
 if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_LittleFS)
     maybe_add_component(joltwallet__littlefs)
 endif()
 if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_WiFiProv)
     maybe_add_component(espressif__network_provisioning)
+endif()
+if(NOT CONFIG_ARDUINO_SELECTIVE_COMPILATION OR CONFIG_ARDUINO_SELECTIVE_ESP_Video)
+    if(IDF_TARGET STREQUAL "esp32s3" OR IDF_TARGET STREQUAL "esp32p4" OR IDF_TARGET STREQUAL "esp32s31")
+        maybe_add_component(espressif__esp_video)
+    endif()
 endif()

@@ -1,3 +1,4 @@
+# Ignore toolchain directories
 tools/esp32-arduino-libs
 tools/xtensa-esp-elf
 tools/xtensa-esp32-elf
@@ -20,12 +21,24 @@ tools/openocd-esp32
 .*.swo
 *~
 
-# Ignore build folder
+# Ignore build, environment, and temporary files
 /build
+tmp/
+*.tmp
+.env
+.venv/
+venv/
+.envrc
+__pycache__/
+build/
+_build/
+.pytest_cache/
+.ruff_cache/
 
 # Ignore files built by Visual Studio/Visual Micro and other IDEs
 [Dd]ebug/
 [Rr]elease/
+!.github/scripts/release
 .vs/
 __vm/
 *.vcxproj*
@@ -33,12 +46,11 @@ __vm/
 platform.sloeber.txt
 boards.sloeber.txt
 /.idea/
+.github/copilot-instructions.md
 
 # Ignore docs build (Sphinx)
 docs/build
 docs/source/_build
-__pycache__/
-_build/
 
 # Test log files
 *.log
@@ -46,6 +58,8 @@ debug.cfg
 debug.svd
 debug_custom.json
 libraries/Insights/examples/*/*.ino.zip
+test_results.json
+debug.xml
 
 # Vale Style
 .vale/styles/*
@@ -63,4 +77,7 @@ libraries/Insights/examples/*/*.ino.zip
 /affected_sketches.txt
 /affected_examples.txt
 /ctags_*
-.github/copilot-instructions.md
+
+# Generated API reference pages (docs/generate_api_docs.py)
+docs/en/api_reference/
+docs/Doxyfile

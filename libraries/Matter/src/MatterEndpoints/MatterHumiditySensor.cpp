@@ -16,8 +16,9 @@
 #ifdef CONFIG_ESP_MATTER_ENABLE_DATA_MODEL
 
 #include <Matter.h>
-#include <app/server/Server.h>
 #include <MatterEndpoints/MatterHumiditySensor.h>
+#include <app/clusters/relative-humidity-measurement-server/RelativeHumidityMeasurementCluster.h>
+#include <app/data-model/Nullable.h>
 
 using namespace esp_matter;
 using namespace esp_matter::endpoint;
@@ -30,7 +31,10 @@ bool MatterHumiditySensor::attributeChangeCB(uint16_t endpoint_id, uint32_t clus
     return false;
   }
 
-  log_d("Humidity Sensor Attr update callback: endpoint: %u, cluster: %u, attribute: %u, val: %u", endpoint_id, cluster_id, attribute_id, val->val.u32);
+  log_d(
+    "Humidity Sensor Attr update callback: endpoint: %u, cluster: %" PRIu32 ", attribute: %" PRIu32 ", val: %" PRIu32, endpoint_id, cluster_id, attribute_id,
+    val->val.u32
+  );
   return ret;
 }
 
@@ -41,10 +45,10 @@ MatterHumiditySensor::~MatterHumiditySensor() {
 }
 
 bool MatterHumiditySensor::begin(uint16_t _rawHumidity) {
-  ArduinoMatter::_init();
+  ensureMatterNode();
 
   if (getEndPointId() != 0) {
-    log_e("Matter Humidity Sensor with Endpoint Id %d device has already been created.", getEndPointId());
+    log_e("Matter Humidity Sensor with Endpoint Id %u device has already been created.", getEndPointId());
     return false;
   }
 
@@ -67,7 +71,8 @@ bool MatterHumiditySensor::begin(uint16_t _rawHumidity) {
   }
   rawHumidity = _rawHumidity;
   setEndPointId(endpoint::get_id(endpoint));
-  log_i("Humidity Sensor created with endpoint_id %d", getEndPointId());
+
+  log_i("Humidity Sensor created with endpoint_id %u", getEndPointId());
 
   started = true;
   return true;
@@ -77,40 +82,45 @@ void MatterHumiditySensor::end() {
   started = false;
 }
 
+void MatterHumiditySensor::onStackStarted() {
+  RelativeHumidityMeasurementCluster *cluster = static_cast<RelativeHumidityMeasurementCluster *>(findRegisteredCluster(RelativeHumidityMeasurement::Id));
+  if (cluster == nullptr) {
+    log_e("RelativeHumidityMeasurement cluster not found after Matter.begin().");
+    return;
+  }
+  lock::ScopedChipStackLock lock(portMAX_DELAY);
+  if (cluster->SetMeasuredValue(chip::app::DataModel::MakeNullable(rawHumidity)) != CHIP_NO_ERROR) {
+    log_e("Failed to apply cached Humidity Sensor value after Matter.begin().");
+  }
+}
+
 bool MatterHumiditySensor::setRawHumidity(uint16_t _rawHumidity) {
   if (!started) {
     log_e("Matter Humidity Sensor device has not begun.");
     return false;
   }
-  // is it a valid percentage value?
   if (_rawHumidity > 10000) {
     log_e("Humidity Sensor Percentage value out of range [0..100].");
     return false;
   }
 
-  // avoid processing if there was no change
-  if (rawHumidity == _rawHumidity) {
+  if (rawHumidity == _rawHumidity && findRegisteredCluster(RelativeHumidityMeasurement::Id) != nullptr) {
     return true;
   }
 
-  esp_matter_attr_val_t humidityVal = esp_matter_invalid(NULL);
+  RelativeHumidityMeasurementCluster *cluster = static_cast<RelativeHumidityMeasurementCluster *>(findRegisteredCluster(RelativeHumidityMeasurement::Id));
+  if (cluster == nullptr) {
+    rawHumidity = _rawHumidity;
+    return true;
+  }
 
-  if (!getAttributeVal(RelativeHumidityMeasurement::Id, RelativeHumidityMeasurement::Attributes::MeasuredValue::Id, &humidityVal)) {
-    log_e("Failed to get Humidity Sensor Attribute.");
+  lock::ScopedChipStackLock lock(portMAX_DELAY);
+  if (cluster->SetMeasuredValue(chip::app::DataModel::MakeNullable(_rawHumidity)) != CHIP_NO_ERROR) {
+    log_e("Failed to update Humidity Sensor Attribute.");
     return false;
   }
-  if (humidityVal.val.u16 != _rawHumidity) {
-    humidityVal.val.u16 = _rawHumidity;
-    bool ret;
-    ret = updateAttributeVal(RelativeHumidityMeasurement::Id, RelativeHumidityMeasurement::Attributes::MeasuredValue::Id, &humidityVal);
-    if (!ret) {
-      log_e("Failed to update Humidity Sensor Attribute.");
-      return false;
-    }
-    rawHumidity = _rawHumidity;
-  }
+  rawHumidity = _rawHumidity;
   log_v("Humidity Sensor set to %.02f Percent", (float)_rawHumidity / 100.00);
-
   return true;
 }
 

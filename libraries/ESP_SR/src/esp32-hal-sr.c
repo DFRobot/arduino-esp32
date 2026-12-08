@@ -6,7 +6,8 @@
 #include "sdkconfig.h"
 #if (CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4) && (CONFIG_MODEL_IN_FLASH || CONFIG_MODEL_IN_SDCARD)
 
-#if !defined(ARDUINO_PARTITION_esp_sr_32) && !defined(ARDUINO_PARTITION_esp_sr_16) && !defined(ARDUINO_PARTITION_esp_sr_8)
+#if !defined(ARDUINO_PARTITION_esp_sr_32) && !defined(ARDUINO_PARTITION_esp_sr_16) && !defined(ARDUINO_PARTITION_esp_sr_16_app4M) \
+  && !defined(ARDUINO_PARTITION_esp_sr_8)
 #warning Compatible partition must be selected for ESP_SR to work
 #endif
 
@@ -365,16 +366,16 @@ esp_err_t sr_start(
 
   // Add commands
   esp_mn_commands_alloc((esp_mn_iface_t *)g_sr_data->multinet, (model_iface_data_t *)g_sr_data->model_data);
-  log_i("add %d commands", cmd_number);
+  log_i("add %lu commands", (unsigned long)cmd_number);
   for (size_t i = 0; i < cmd_number; i++) {
     char *phonemes = flite_g2p(sr_commands[i].str, 1);
     if (phonemes == NULL) {
-      log_e("failed to generate phonemes for cmd[%d] phrase[%d]:'%s'", sr_commands[i].command_id, i, sr_commands[i].str);
+      log_e("failed to generate phonemes for cmd[%d] phrase[%lu]:'%s'", sr_commands[i].command_id, (unsigned long)i, sr_commands[i].str);
       continue;
     }
     esp_mn_commands_phoneme_add(sr_commands[i].command_id, (const char *)(sr_commands[i].str), phonemes);
     free(phonemes);
-    log_i("  cmd[%d] phrase[%d]:'%s'", sr_commands[i].command_id, i, sr_commands[i].str);
+    log_i("  cmd[%d] phrase[%lu]:'%s'", sr_commands[i].command_id, (unsigned long)i, sr_commands[i].str);
   }
 
   // Load commands

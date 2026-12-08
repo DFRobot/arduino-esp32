@@ -37,6 +37,32 @@
 #include "freertos/semphr.h"
 #include "freertos/event_groups.h"
 
+/**
+ * DMA buffer alignment requirement for the current target.
+ *
+ * When a chip has an L2 cache, GDMA routes through it and the L2 cache-line
+ * size is the binding alignment constraint for DMA buffers (both address and
+ * size must be a multiple of this value). On chips with only an L1 cache the
+ * L1 cache-line size applies. On chips without any DMA-relevant cache,
+ * the DMA engine itself still requires 4-byte (word) alignment.
+ */
+#if defined(CONFIG_CACHE_L2_CACHE_LINE_SIZE)
+#define ESP_ARDUINO_DMA_BUF_ALIGN CONFIG_CACHE_L2_CACHE_LINE_SIZE
+#elif defined(CONFIG_CACHE_L1_CACHE_LINE_SIZE)
+#define ESP_ARDUINO_DMA_BUF_ALIGN CONFIG_CACHE_L1_CACHE_LINE_SIZE
+#else
+#define ESP_ARDUINO_DMA_BUF_ALIGN 4
+#endif
+
+/** True when a pointer address is aligned to the DMA requirement. */
+#define ESP_ARDUINO_DMA_IS_PTR_ALIGNED(ptr) (((uintptr_t)(ptr) & ((ESP_ARDUINO_DMA_BUF_ALIGN) - 1)) == 0)
+
+/** True when a byte count is a multiple of the DMA alignment requirement. */
+#define ESP_ARDUINO_DMA_IS_SIZE_ALIGNED(sz) (((sz) & ((ESP_ARDUINO_DMA_BUF_ALIGN) - 1)) == 0)
+
+/* Compile-time check: the alignment value must be a power of two. */
+_Static_assert(((ESP_ARDUINO_DMA_BUF_ALIGN) & ((ESP_ARDUINO_DMA_BUF_ALIGN)-1)) == 0, "ESP_ARDUINO_DMA_BUF_ALIGN must be a power of two");
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -70,6 +96,8 @@ static const uint8_t BOOT_PIN = 9;
 static const uint8_t BOOT_PIN = 35;
 #elif CONFIG_IDF_TARGET_ESP32C5
 static const uint8_t BOOT_PIN = 28;
+#elif CONFIG_IDF_TARGET_ESP32S31
+static const uint8_t BOOT_PIN = 61;
 #else
 #error BOOT_PIN not defined for this chip!
 #endif
@@ -87,6 +115,7 @@ void yield(void);
 #include "esp32-hal-matrix.h"
 #include "esp32-hal-uart.h"
 #include "esp32-hal-gpio.h"
+#include "esp32-hal-ldo.h"
 #include "esp32-hal-touch.h"
 #include "esp32-hal-touch-ng.h"
 #include "esp32-hal-dac.h"
@@ -103,6 +132,7 @@ void yield(void);
 #include "esp32-hal-cpu.h"
 #include "esp32-hal-hosted.h"
 
+// value must be non-negative: 0 (off) to (2^resolution)-1 (on). Default 8-bit: 0..255.
 void analogWrite(uint8_t pin, int value);
 void analogWriteFrequency(uint8_t pin, uint32_t freq);
 void analogWriteResolution(uint8_t pin, uint8_t bits);

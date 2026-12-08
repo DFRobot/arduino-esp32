@@ -1,4 +1,4 @@
-// Copyright 2025 Espressif Systems (Shanghai) PTE LTD
+// Copyright 2026 Espressif Systems (Shanghai) PTE LTD
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,25 +52,25 @@ const char *multistate_custom_state_names[6] = {"Off", "On", "UltraSlow", "Slow"
 
 void onStateChange(uint16_t state) {
   // print the state
-  Serial.printf("Received state change: %d\r\n", state);
+  Serial.printf("Received state change: %u\r\n", state);
   // print the state name using the stored state names
   const char *const *state_names = ZB_MULTISTATE_APPLICATION_TYPE_7_STATE_NAMES;
   if (state_names && state < zbMultistateDevice.getMultistateOutputStateNamesLength()) {
     Serial.printf("State name: %s\r\n", state_names[state]);
   }
   // print state index of possible options
-  Serial.printf("State index: %d / %d\r\n", state, zbMultistateDevice.getMultistateOutputStateNamesLength() - 1);
+  Serial.printf("State index: %u / %u\r\n", state, zbMultistateDevice.getMultistateOutputStateNamesLength() - 1);
 }
 
 void onStateChangeCustom(uint16_t state) {
   // print the state
-  Serial.printf("Received state change: %d\r\n", state);
+  Serial.printf("Received state change: %u\r\n", state);
   // print the state name using the stored state names
   if (state < zbMultistateDeviceCustom.getMultistateOutputStateNamesLength()) {
     Serial.printf("State name: %s\r\n", multistate_custom_state_names[state]);
   }
   // print state index of possible options
-  Serial.printf("State index: %d / %d\r\n", state, zbMultistateDeviceCustom.getMultistateOutputStateNamesLength() - 1);
+  Serial.printf("State index: %u / %u\r\n", state, zbMultistateDeviceCustom.getMultistateOutputStateNamesLength() - 1);
 
   Serial.print("Changing to fan mode to: ");
   switch (state) {
@@ -85,12 +85,19 @@ void onStateChangeCustom(uint16_t state) {
 }
 
 void setup() {
-  log_d("Starting serial");
   Serial.begin(115200);
 
   // Init button switch
   log_d("Init button switch");
   pinMode(button, INPUT_PULLUP);
+
+  // Initialize Zigbee stack as router
+  if (!Zigbee.role(ZIGBEE_ROUTER)) {
+    Serial.println("Zigbee failed to init!");
+    Serial.println("Rebooting...");
+    delay(1000);
+    ESP.restart();
+  }
 
   // Optional: set Zigbee device name and model
   log_d("Set Zigbee device name and model");
@@ -134,8 +141,8 @@ void setup() {
   Zigbee.addEndpoint(&zbMultistateDeviceCustom);
 
   Serial.println("Starting Zigbee...");
-  // When all EPs are registered, start Zigbee in Router Device mode
-  if (!Zigbee.begin(ZIGBEE_ROUTER)) {
+  // When all EPs are registered, start Zigbee
+  if (!Zigbee.begin()) {
     Serial.println("Zigbee failed to start!");
     Serial.println("Rebooting...");
     ESP.restart();

@@ -129,12 +129,11 @@ size_t Print::print(unsigned long n, int base) {
 }
 
 size_t Print::print(long long n, int base) {
-  int t = 0;
   if (base == 10 && n < 0) {
-    t = print('-');
-    n = -n;
+    return print('-') + printNumber(static_cast<unsigned long long>(-(n + 1)) + 1ULL, base);
   }
-  return printNumber(static_cast<unsigned long long>(n), base) + t;
+
+  return printNumber(static_cast<unsigned long long>(n), base);
 }
 
 size_t Print::print(unsigned long long n, int base) {
@@ -296,10 +295,10 @@ size_t Print::printNumber(unsigned long long n, uint8_t base) {
 size_t Print::printFloat(double number, uint8_t digits) {
   size_t n = 0;
 
-  if (isnan(number)) {
+  if (std::isnan(number)) {
     return print("nan");
   }
-  if (isinf(number)) {
+  if (std::isinf(number)) {
     return print("inf");
   }
   if (number > 4294967040.0) {

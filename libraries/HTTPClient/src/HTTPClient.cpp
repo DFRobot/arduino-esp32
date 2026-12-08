@@ -35,6 +35,32 @@
 /// Cookie jar support
 #include <time.h>
 
+// Strip RFC 3986 brackets so connect() and Host formatting share one canonical form.
+static String stripHttpHostBrackets(const String &host) {
+  if (host.startsWith("[") && host.endsWith("]") && host.length() >= 2) {
+    return host.substring(1, host.length() - 1);
+  }
+  return host;
+}
+
+// Parse an explicit port string from a URL authority (digits only, 0..65535).
+static bool parseHttpPortString(const String &port_str, uint16_t &port_out) {
+  if (port_str.length() == 0) {
+    return false;
+  }
+  for (unsigned i = 0; i < port_str.length(); i++) {
+    if (!isDigit(port_str[i])) {
+      return false;
+    }
+  }
+  long value = port_str.toInt();
+  if (value < 0 || value > 65535) {
+    return false;
+  }
+  port_out = (uint16_t)value;
+  return true;
+}
+
 #ifdef HTTPCLIENT_1_1_COMPATIBLE
 class TransportTraits {
 public:
@@ -47,33 +73,54 @@ public:
   virtual bool verify(NetworkClient &client, const char *host) {
     return true;
   }
+
+#ifndef HTTPCLIENT_NOSECURE
+  virtual void setTrust(bool insecure, HTTPClient::CABundleAttachFn caBundleAttach) {
+    (void)insecure;
+    (void)caBundleAttach;
+  }
+#endif  // HTTPCLIENT_NOSECURE
 };
 
 #ifndef HTTPCLIENT_NOSECURE
 class TLSTraits : public TransportTraits {
 public:
-  TLSTraits(const char *CAcert, const char *clicert = nullptr, const char *clikey = nullptr) : _cacert(CAcert), _clicert(clicert), _clikey(clikey) {}
+  TLSTraits(const char *CAcert, const char *clicert = nullptr, const char *clikey = nullptr)
+    : _cacert(CAcert), _clicert(clicert), _clikey(clikey), _insecure(false), _caBundleAttach(nullptr) {}
 
   std::unique_ptr<NetworkClient> create() override {
     return std::unique_ptr<NetworkClient>(new NetworkClientSecure());
   }
 
   bool verify(NetworkClient &client, const char *host) override {
+    (void)host;
     NetworkClientSecure &wcs = static_cast<NetworkClientSecure &>(client);
-    if (_cacert == nullptr) {
+    if (_insecure) {
       wcs.setInsecure();
-    } else {
+    } else if (_cacert != nullptr) {
       wcs.setCACert(_cacert);
       wcs.setCertificate(_clicert);
       wcs.setPrivateKey(_clikey);
+    } else if (_caBundleAttach != nullptr) {
+      _caBundleAttach(wcs);
+    } else {
+      log_e("No trust anchor for HTTPS: pass a CA certificate, call useBuiltinCACertBundle() or setInsecure()");
+      return false;
     }
     return true;
+  }
+
+  void setTrust(bool insecure, HTTPClient::CABundleAttachFn caBundleAttach) override {
+    _insecure = insecure;
+    _caBundleAttach = caBundleAttach;
   }
 
 protected:
   const char *_cacert;
   const char *_clicert;
   const char *_clikey;
+  bool _insecure;
+  HTTPClient::CABundleAttachFn _caBundleAttach;
 };
 #endif  // HTTPCLIENT_NOSECURE
 #endif  // HTTPCLIENT_1_1_COMPATIBLE
@@ -167,7 +214,7 @@ bool HTTPClient::begin(NetworkClient &client, String host, uint16_t port, String
   _client = &client;
 
   clear();
-  _host = host;
+  _host = stripHttpHostBrackets(host);
   _port = port;
   _uri = uri;
   _protocol = (https ? "https" : "http");
@@ -194,12 +241,16 @@ bool HTTPClient::begin(String url, const char *CAcert) {
   if (!beginInternal(url, "https")) {
     return false;
   }
+  if (CAcert != nullptr) {
+    _insecure = false;
+  }
   _secure = true;
   _transportTraits = TransportTraitsPtr(new TLSTraits(CAcert));
   if (!_transportTraits) {
     log_e("could not create transport traits");
     return false;
   }
+  _transportTraits->setTrust(_insecure, _caBundleAttach);
 
   return true;
 }
@@ -270,15 +321,46 @@ bool HTTPClient::beginInternal(String url, const char *expectedProtocol) {
     _base64Authorization = base64::encode(auth);
   }
 
-  // get port
-  index = host.indexOf(':');
+  // Host / port. RFC 3986 IPv6 literals use brackets: [2001:db8::1]:8080
   String the_host;
-  if (index >= 0) {
-    the_host = host.substring(0, index);  // hostname
-    host.remove(0, (index + 1));          // remove hostname + :
-    _port = host.toInt();                 // get port
+  if (host.startsWith("[")) {
+    int closing = host.indexOf(']');
+    if (closing < 0) {
+      log_e("failed to parse IPv6 host (missing ']')");
+      return false;
+    }
+    the_host = host.substring(1, closing);
+    if (the_host.length() == 0) {
+      log_e("failed to parse IPv6 host (empty)");
+      return false;
+    }
+    if ((size_t)(closing + 1) < host.length()) {
+      if (host.charAt(closing + 1) != ':') {
+        log_e("failed to parse IPv6 URL (expected ':' after ']')");
+        return false;
+      }
+      String port_str = host.substring(closing + 2);
+      uint16_t parsed_port = 0;
+      if (!parseHttpPortString(port_str, parsed_port)) {
+        log_e("failed to parse IPv6 URL port '%s'", port_str.c_str());
+        return false;
+      }
+      _port = parsed_port;
+    }
   } else {
-    the_host = host;
+    index = host.indexOf(':');
+    if (index >= 0) {
+      the_host = host.substring(0, index);  // hostname
+      String port_str = host.substring(index + 1);
+      uint16_t parsed_port = 0;
+      if (!parseHttpPortString(port_str, parsed_port)) {
+        log_e("failed to parse URL port '%s'", port_str.c_str());
+        return false;
+      }
+      _port = parsed_port;
+    } else {
+      the_host = host;
+    }
   }
   if (_host != the_host && connected()) {
     log_d("switching host from '%s' to '%s'. disconnecting first", _host.c_str(), the_host.c_str());
@@ -287,7 +369,7 @@ bool HTTPClient::beginInternal(String url, const char *expectedProtocol) {
   }
   _host = the_host;
   _uri = url;
-  log_d("protocol: %s, host: %s port: %d url: %s", _protocol.c_str(), _host.c_str(), _port, _uri.c_str());
+  log_d("protocol: %s, host: %s port: %u url: %s", _protocol.c_str(), _host.c_str(), _port, _uri.c_str());
   return true;
 }
 
@@ -300,11 +382,11 @@ bool HTTPClient::begin(String host, uint16_t port, String uri) {
   }
 
   clear();
-  _host = host;
+  _host = stripHttpHostBrackets(host);
   _port = port;
   _uri = uri;
   _transportTraits = TransportTraitsPtr(new TransportTraits());
-  log_d("host: %s port: %d uri: %s", host.c_str(), port, uri.c_str());
+  log_d("host: %s port: %u uri: %s", _host.c_str(), port, uri.c_str());
   return true;
 }
 
@@ -317,13 +399,14 @@ bool HTTPClient::begin(String host, uint16_t port, String uri, const char *CAcer
   }
 
   clear();
-  _host = host;
+  _host = stripHttpHostBrackets(host);
   _port = port;
   _uri = uri;
 
   if (strlen(CAcert) == 0) {
     return false;
   }
+  _insecure = false;
   _secure = true;
   _transportTraits = TransportTraitsPtr(new TLSTraits(CAcert));
   return true;
@@ -337,13 +420,14 @@ bool HTTPClient::begin(String host, uint16_t port, String uri, const char *CAcer
   }
 
   clear();
-  _host = host;
+  _host = stripHttpHostBrackets(host);
   _port = port;
   _uri = uri;
 
   if (strlen(CAcert) == 0) {
     return false;
   }
+  _insecure = false;
   _secure = true;
   _transportTraits = TransportTraitsPtr(new TLSTraits(CAcert, cli_cert, cli_key));
   return true;
@@ -480,6 +564,33 @@ void HTTPClient::setTimeout(uint16_t timeout) {
   }
 }
 
+#ifndef HTTPCLIENT_NOSECURE
+void HTTPClient::setInsecure() {
+  _insecure = true;
+  _caBundleAttach = nullptr;
+#ifdef HTTPCLIENT_1_1_COMPATIBLE
+  if (_transportTraits) {
+    _transportTraits->setTrust(_insecure, _caBundleAttach);
+  }
+#endif  // HTTPCLIENT_1_1_COMPATIBLE
+  log_w("HTTPClient: TLS certificate validation disabled (setInsecure)");
+}
+
+static void attachBuiltinCACertBundle(NetworkClientSecure &client) {
+  client.useBuiltinCACertBundle();
+}
+
+void HTTPClient::useBuiltinCACertBundle() {
+  _insecure = false;
+  _caBundleAttach = &attachBuiltinCACertBundle;
+#ifdef HTTPCLIENT_1_1_COMPATIBLE
+  if (_transportTraits) {
+    _transportTraits->setTrust(_insecure, _caBundleAttach);
+  }
+#endif  // HTTPCLIENT_1_1_COMPATIBLE
+}
+#endif  // HTTPCLIENT_NOSECURE
+
 /**
  * use HTTP1.0
  * @param use
@@ -571,7 +682,7 @@ int HTTPClient::sendRequest(const char *type, uint8_t *payload, size_t size) {
       }
     }
 
-    log_d("request type: '%s' redirCount: %d\n", type, redirectCount);
+    log_d("request type: '%s' redirCount: %u\n", type, redirectCount);
 
     // connect to server
     if (!connect()) {
@@ -637,7 +748,7 @@ int HTTPClient::sendRequest(const char *type, uint8_t *payload, size_t size) {
               // allow GET and HEAD methods without force
               !strcmp(type, "GET") || !strcmp(type, "HEAD")) {
             redirectCount += 1;
-            log_d("following redirect (the same method): '%s' redirCount: %d\n", _location.c_str(), redirectCount);
+            log_d("following redirect (the same method): '%s' redirCount: %u\n", _location.c_str(), redirectCount);
             if (!setURL(_location)) {
               log_d("failed setting URL for redirection\n");
               // no redirection
@@ -654,7 +765,7 @@ int HTTPClient::sendRequest(const char *type, uint8_t *payload, size_t size) {
         case HTTP_CODE_SEE_OTHER:
         {
           redirectCount += 1;
-          log_d("following redirect (dropped to GET/HEAD): '%s' redirCount: %d\n", _location.c_str(), redirectCount);
+          log_d("following redirect (dropped to GET/HEAD): '%s' redirCount: %u\n", _location.c_str(), redirectCount);
           if (!setURL(_location)) {
             log_d("failed setting URL for redirection\n");
             // no redirection
@@ -770,7 +881,7 @@ int HTTPClient::sendRequest(const char *type, Stream *stream, size_t size) {
           // some time for the stream
           delay(1);
 
-          int leftBytes = (readBytes - bytesWrite);
+          int leftBytes = (bytesRead - bytesWrite);
 
           // retry to send the missed bytes
           bytesWrite = _client->write((const uint8_t *)(buff + bytesWrite), leftBytes);
@@ -793,7 +904,7 @@ int HTTPClient::sendRequest(const char *type, Stream *stream, size_t size) {
 
         // count bytes to read left
         if (len > 0) {
-          len -= readBytes;
+          len -= bytesRead;
         }
 
         delay(0);
@@ -805,7 +916,7 @@ int HTTPClient::sendRequest(const char *type, Stream *stream, size_t size) {
     free(buff);
 
     if (size && (int)size != bytesWritten) {
-      log_d("Stream payload bytesWritten %d and size %d mismatch!.", bytesWritten, size);
+      log_d("Stream payload bytesWritten %d and size %lu mismatch!.", bytesWritten, (unsigned long)size);
       log_d("ERROR SEND PAYLOAD FAILED!");
       return returnError(HTTPC_ERROR_SEND_PAYLOAD_FAILED);
     } else {
@@ -854,6 +965,29 @@ NetworkClient *HTTPClient::getStreamPtr(void) {
 
   log_w("getStreamPtr: not connected");
   return nullptr;
+}
+
+NetworkClient *HTTPClient::getClient(void) {
+#ifdef HTTPCLIENT_1_1_COMPATIBLE
+  if (_transportTraits && !_client) {
+    _tcpDeprecated = _transportTraits->create();
+    if (!_tcpDeprecated) {
+      log_e("could not create client");
+      return nullptr;
+    }
+    _client = _tcpDeprecated.get();
+  }
+  // Reapply transport settings on every retrieval. Deprecated begin() calls can
+  // replace the traits while retaining the lazily allocated client.
+  if (_tcpDeprecated && !_transportTraits->verify(*_client, _host.c_str())) {
+    log_e("transport level verify failed");
+    _client->stop();
+    _client = nullptr;
+    _tcpDeprecated.reset(nullptr);
+    return nullptr;
+  }
+#endif
+  return _client;
 }
 
 /**
@@ -1075,37 +1209,23 @@ bool HTTPClient::connect(void) {
   if (connected()) {
     if (_reuse) {
       log_d("already connected, reusing connection");
-    } else {
-      log_d("already connected, try reuse!");
+      while (_client->available() > 0) {
+        _client->read();
+      }
+      return true;
     }
-    while (_client->available() > 0) {
-      _client->read();
-    }
-    return true;
+    // HTTP/1.0 and Connection: close cannot reuse the socket. The previous
+    // response (including a 302 with no body) may still look "connected"
+    // because the peer FIN has not been observed yet. Sending the next
+    // request on that socket — typical after a redirect — fails.
+    log_d("already connected, closing because reuse is disabled");
+    _client->stop();
   }
 
-#ifdef HTTPCLIENT_1_1_COMPATIBLE
-  if (_transportTraits && !_client) {
-    _tcpDeprecated = _transportTraits->create();
-    if (!_tcpDeprecated) {
-      log_e("failed to create client");
-      return false;
-    }
-    _client = _tcpDeprecated.get();
-  }
-#endif
-
-  if (!_client) {
+  if (!getClient()) {
     log_d("HTTPClient::begin was not called or returned error");
     return false;
   }
-#ifdef HTTPCLIENT_1_1_COMPATIBLE
-  if (_tcpDeprecated && !_transportTraits->verify(*_client, _host.c_str())) {
-    log_d("transport level verify failed");
-    _client->stop();
-    return false;
-  }
-#endif
   if (!_client->connect(_host.c_str(), _port, _connectTimeout)) {
     log_d("failed connect to %s:%u", _host.c_str(), _port);
     return false;
@@ -1142,7 +1262,17 @@ bool HTTPClient::sendHeader(const char *type) {
     header += "1";
   }
 
-  header += String(F("\r\nHost: ")) + _host;
+  // RFC 3986 / RFC 7230: IPv6 literals in Host must be bracketed (once).
+  header += String(F("\r\nHost: "));
+  if (_host.startsWith("[")) {
+    header += _host;
+  } else if (_host.indexOf(':') >= 0) {
+    header += '[';
+    header += _host;
+    header += ']';
+  } else {
+    header += _host;
+  }
   if (_port != 80 && _port != 443) {
     header += ':';
     header += String(_port);
@@ -1244,7 +1374,7 @@ int HTTPClient::handleHeaderResponse() {
         }
 
         if (_collectAllHeaders && headerName.length() > 0) {
-          _currentHeaders.emplace_back(headerName, headerValue);
+          _currentHeaders.push_back({headerName, headerValue});
         } else {
           for (size_t i = 0; i < _currentHeaders.size(); ++i) {
             if (_currentHeaders[i].key.equalsIgnoreCase(headerName)) {
@@ -1314,6 +1444,10 @@ int HTTPClient::writeToStreamDataBlock(Stream *stream, int size) {
   uint8_t *buff = (uint8_t *)malloc(buff_size);
 
   if (buff) {
+    // a server gone silent without closing stays connected(): give up
+    // after _tcpTimeout without data, as handleHeaderResponse() does
+    unsigned long lastDataTime = millis();
+
     // read all data from server
     while (connected() && (len > 0 || len == -1)) {
 
@@ -1344,6 +1478,19 @@ int HTTPClient::writeToStreamDataBlock(Stream *stream, int size) {
 
         // read data
         int bytesRead = _client->readBytes(buff, readBytes);
+
+        // readBytes() returns nothing once the stream timeout passes without
+        // data, or at once over TLS when nothing has arrived yet
+        if (bytesRead == 0) {
+          if ((millis() - lastDataTime) >= _tcpTimeout) {
+            log_w("read timeout after %d bytes", bytesWritten);
+            free(buff);
+            return HTTPC_ERROR_READ_TIMEOUT;
+          }
+          delay(1);
+          continue;
+        }
+        lastDataTime = millis();
 
         // write it to Stream
         int bytesWrite = stream->write(buff, bytesRead);
@@ -1392,6 +1539,11 @@ int HTTPClient::writeToStreamDataBlock(Stream *stream, int size) {
 
         delay(0);
       } else {
+        if ((millis() - lastDataTime) >= _tcpTimeout) {
+          log_w("read timeout after %d bytes", bytesWritten);
+          free(buff);
+          return HTTPC_ERROR_READ_TIMEOUT;
+        }
         delay(1);
       }
     }

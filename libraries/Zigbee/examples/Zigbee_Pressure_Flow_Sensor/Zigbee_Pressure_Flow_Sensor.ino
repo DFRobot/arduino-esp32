@@ -1,4 +1,4 @@
-// Copyright 2024 Espressif Systems (Shanghai) PTE LTD
+// Copyright 2026 Espressif Systems (Shanghai) PTE LTD
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,6 +48,14 @@ void setup() {
   // Init button switch
   pinMode(button, INPUT_PULLUP);
 
+  // Initialize Zigbee stack as end device
+  if (!Zigbee.role(ZIGBEE_END_DEVICE)) {
+    Serial.println("Zigbee failed to init!");
+    Serial.println("Rebooting...");
+    delay(1000);
+    ESP.restart();
+  }
+
   // Optional: set Zigbee device name and model
   zbFlowSensor.setManufacturerAndModel("Espressif", "ZigbeeFlowSensor");
 
@@ -70,8 +78,8 @@ void setup() {
   Zigbee.addEndpoint(&zbFlowSensor);
   Zigbee.addEndpoint(&zbPressureSensor);
 
-  Serial.println("Starting Zigbee...");
   // When all EPs are registered, start Zigbee in End Device mode
+  Serial.println("Starting Zigbee...");
   if (!Zigbee.begin()) {
     Serial.println("Zigbee failed to start!");
     Serial.println("Rebooting...");
@@ -104,7 +112,7 @@ void loop() {
     uint16_t pressure_value = (uint16_t)temperatureRead() * 100;  //*100 for demonstration so the value is in 1000-3000hPa
     Serial.printf("Updating flow sensor value to %.2f m3/h\r\n", flow_value);
     zbFlowSensor.setFlow(flow_value);
-    Serial.printf("Updating pressure sensor value to %d hPa\r\n", pressure_value);
+    Serial.printf("Updating pressure sensor value to %u hPa\r\n", pressure_value);
     zbPressureSensor.setPressure(pressure_value);
   }
 
